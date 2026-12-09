@@ -53,6 +53,7 @@ export const SYNTHETIC_DEMO_CATALOG: DemoOperatorEntry[] = [
       longitude: -3.5676,
       total_capacity: 100,
       operational_buffer: 10,
+      modality: "valet",
       active: true,
       created_at: "2026-10-01T00:00:00Z",
       updated_at: "2026-10-26T00:00:00Z",
@@ -212,6 +213,7 @@ export const SYNTHETIC_DEMO_CATALOG: DemoOperatorEntry[] = [
       longitude: -3.5823,
       total_capacity: 200,
       operational_buffer: 15,
+      modality: "shuttle",
       active: true,
       created_at: "2026-10-01T00:00:00Z",
       updated_at: "2026-10-26T00:00:00Z",
@@ -339,6 +341,7 @@ export const SYNTHETIC_DEMO_CATALOG: DemoOperatorEntry[] = [
       longitude: -3.5512,
       total_capacity: 80,
       operational_buffer: 5,
+      modality: "shuttle",
       active: true,
       created_at: "2026-10-01T00:00:00Z",
       updated_at: "2026-10-26T00:00:00Z",
@@ -391,6 +394,10 @@ export function getDemoSyntheticFacilities(
   const manualList: FacilityWithServices[] = [];
 
   for (const entry of SYNTHETIC_DEMO_CATALOG) {
+    // Public catalog strictly excludes entries without verified structured modality
+    if (entry.facility.modality !== "valet" && entry.facility.modality !== "shuttle") {
+      continue;
+    }
     if (
       airportId &&
       airportId !== "" &&

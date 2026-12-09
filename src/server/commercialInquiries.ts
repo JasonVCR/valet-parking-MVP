@@ -1,117 +1,20 @@
 /**
- * Server-side commercial inquiry service.
- *
- * Implements real commercial inquiry persistence for operators/facilities
- * that do not support automated real-time booking holds.
- *
- * Enforces:
- * - Data validation & length constraints.
- * - Idempotent deduplication via deterministic SHA-256 key.
- * - Zero booking hold creation (no hold is ever created for unverified quotes).
+ * Server Action entrypoint for commercial inquiries.
+ * Accepts ONLY validated `params` from clients (never dependency/identity overrides).
  */
 
 "use server";
 
-import { z } from "zod";
-import { createHash } from "crypto";
+import {
+  executeCommercialInquiry,
+  type CommercialInquiryInput,
+  type CommercialInquiryResponse,
+} from "./commercialInquiriesCore";
 
-const isValidId = (val: string) =>
-  /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(val) ||
-  /^demo-[a-z0-9-]+$/i.test(val);
-
-export const commercialInquirySchema = z.object({
-  facility_id: z.string().refine(isValidId, { message: "Identificador de instalación no válido" }),
-  service_id: z.string().refine(isValidId, { message: "Identificador de servicio no válido" }).optional().nullable(),
-  airport_id: z.string().refine(isValidId, { message: "Identificador de aeropuerto no válido" }).optional().nullable(),
-  entry_at: z.string().datetime({ message: "Fecha de entrada no válida" }),
-  exit_at: z.string().datetime({ message: "Fecha de salida no válida" }),
-  contact_name: z.string().trim().min(2).max(100).optional().nullable(),
-  contact_email: z.string().trim().email().optional().nullable(),
-  contact_phone: z.string().trim().min(5).max(30).optional().nullable(),
-  notes: z.string().trim().max(1000).optional().nullable(),
-});
-
-export type CommercialInquiryInput = z.infer<typeof commercialInquirySchema>;
-
-export interface CommercialInquiryResponse {
-  success: boolean;
-  inquiryId?: string;
-  error?: string;
-  code?: string;
-  isDemo?: boolean;
-}
-
-function isDemoMode(): boolean {
-  return (
-    !process.env.NEXT_PUBLIC_SUPABASE_URL ||
-    !process.env.NEXT_PUBLIC_SUPABASE_ANON_KEY
-  );
-}
+export type { CommercialInquiryInput, CommercialInquiryResponse };
 
 export async function submitCommercialInquiryAction(
   params: CommercialInquiryInput
 ): Promise<CommercialInquiryResponse> {
-  const validation = commercialInquirySchema.safeParse(params);
-  if (!validation.success) {
-    const issue = validation.error.issues[0];
-    return {
-      success: false,
-      error: issue ? issue.message : "Datos de consulta comercial no válidos",
-      code: "VALIDATION_ERROR",
-    };
-  }
-
-  const data = validation.data;
-
-  // Compute deterministic idempotency key
-  const identityPart = data.contact_email || data.contact_phone || "anonymous_lead";
-  const rawKey = `${data.facility_id}:${data.service_id ?? "none"}:${data.entry_at}:${data.exit_at}:${identityPart}`;
-  const idempotencyKey = createHash("sha256").update(rawKey).digest("hex");
-
-  if (isDemoMode() || data.facility_id.startsWith("demo-")) {
-    const demoInquiryId = `demo-inq-${idempotencyKey.slice(0, 12)}`;
-    return {
-      success: true,
-      inquiryId: demoInquiryId,
-      isDemo: true,
-    };
-  }
-
-  try {
-    const { createSupabaseServerClient } = await import("@/lib/supabase/server");
-    const supabase = await createSupabaseServerClient();
-
-    const { data: inquiryId, error } = await supabase.rpc("submit_commercial_inquiry", {
-      p_facility_id: data.facility_id,
-      p_entry_at: data.entry_at,
-      p_exit_at: data.exit_at,
-      p_idempotency_key: idempotencyKey,
-      p_service_id: data.service_id || null,
-      p_airport_id: data.airport_id || null,
-      p_contact_name: data.contact_name || null,
-      p_contact_email: data.contact_email || null,
-      p_contact_phone: data.contact_phone || null,
-      p_notes: data.notes || null,
-    });
-
-    if (error) {
-      return {
-        success: false,
-        error: error.message,
-        code: error.code || "DB_ERROR",
-      };
-    }
-
-    return {
-      success: true,
-      inquiryId: String(inquiryId),
-      isDemo: false,
-    };
-  } catch (err) {
-    return {
-      success: false,
-      error: err instanceof Error ? err.message : "Error al procesar consulta comercial",
-      code: "SERVER_ERROR",
-    };
-  }
+  return executeCommercialInquiry(params);
 }

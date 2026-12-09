@@ -74,7 +74,7 @@ function buildFacility(opts: {
     longitude: null,
     total_capacity: 50,
     operational_buffer: 5,
-    modality: opts.modality,
+    modality: opts.modality ?? null,
     feature_ev_charging: "unknown",
     feature_car_wash: "unknown",
     feature_covered: opts.covered ?? "unknown",
@@ -172,16 +172,23 @@ Crawl-delay: 1
     expect(validateRobotsRules(robots, "/tarifas-privadas/publico").allowed).toBe(true);
 
     let pageCalled = false;
-    const mockFetch = async (url: string): Promise<Response> => {
-      if (url.endsWith("/robots.txt")) {
-        return new Response("User-agent: *\nDisallow: /tarifas\n", { status: 200 });
-      }
-      pageCalled = true;
-      return new Response("<html>should not be fetched</html>", { status: 200 });
-    };
-
     const fetchResult = await fetchOperatorPageWithCompliance("https://ejemplo-parking.es/tarifas", {
-      fetchImpl: mockFetch,
+      dnsLookupImpl: async () => [{ address: "93.184.216.34", family: 4 }],
+      pinnedTransportImpl: async ({ url }) => {
+        if (url.pathname === "/robots.txt") {
+          return {
+            status: 200,
+            headers: { "content-type": "text/plain" },
+            body: "User-agent: *\nDisallow: /tarifas\n",
+          };
+        }
+        pageCalled = true;
+        return {
+          status: 200,
+          headers: { "content-type": "text/html" },
+          body: "<html>should not be fetched</html>",
+        };
+      },
       sleepImpl: async () => {},
     });
 

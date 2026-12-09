@@ -1,22 +1,29 @@
 /**
  * Market Discovery, Provider Architecture, and Verifiable Tariff Normalization Engine.
  *
- * Implements an isolated, polite, and verifiable acquisition pipeline for airport
- * parking operators across target airports (MAD, BCN, AGP, ALC, VLC).
+ * Implements an isolated, polite, SSRF-hardened, and verifiable acquisition pipeline
+ * for airport parking operators across target airports (MAD, BCN, AGP, ALC, VLC).
  *
- * Security & Integrity Guarantees (Increment 8.3):
- * 1. Zero invented/hardcoded prices: no fallback tariffs (no 2200c, 3800c, or 2000c).
- * 2. Search snippets alone NEVER verify an operator or generate tariff bands.
- * 3. SHA-256 content_hash is computed over actual downloaded page/feed content, never over URL.
- * 4. Strict robots.txt compliance (Allow/Disallow longest-prefix specificity, Crawl-delay)
- *    plus URL/SSRF validation and private/checkout path exclusion before any page fetch.
- * 5. Domain-normalized deduplication (handles full URLs, excludes generic addresses,
- *    flags ambiguous cases to manual review instead of silently dropping).
- * 6. Feature verification requires individual verifiable evidence; otherwise remains 'unknown'.
- * 7. TestCuratedCatalogProvider is forbidden in production and never the default provider.
+ * Security & Integrity Guarantees (Increment 8.4):
+ * 1. Strict SSRF URL validation: HTTP/HTTPS only, no embedded credentials, authorized ports
+ *    only (80/443), comprehensive IPv4/IPv6/IPv4-mapped IPv6 & alternative IP blocking.
+ * 2. DNS resolution & DNS rebinding protection: resolves A/AAAA records before connecting,
+ *    rejects if ANY resolved IP is non-public, and pins the TCP/TLS socket to the validated
+ *    IP (preserving Host header & TLS SNI) so the hostname is never re-resolved.
+ * 3. Controlled redirects (max 5 hops): re-validates URL, protocol (no HTTPS->HTTP downgrade),
+ *    loops, and DNS/IPs on every hop for both operator pages and robots.txt.
+ * 4. Bounded streaming downloads: configurable max bytes (2 MiB pages, >= 500 KiB robots.txt),
+ *    strict Content-Type validation, timeouts, and deterministic resource cleanup.
+ * 5. RFC 9309 robots.txt compliance: 24h cache, 5xx/network errors fail closed (disallow),
+ *    401/403/429 conservative disallow, 404/410 allow, longest-prefix Allow/Disallow + Crawl-delay.
+ * 6. Zero invented/hardcoded prices & individual evidence for features.
  */
 
 import { createHash } from "crypto";
+import { lookup as dnsLookup } from "dns/promises";
+import * as http from "http";
+import * as https from "https";
+import { isIP } from "net";
 import { z } from "zod";
 import type {
   TariffSourceType,
@@ -47,7 +54,7 @@ export function computeContentHash(content: string): string {
   return createHash("sha256").update(content.trim(), "utf8").digest("hex");
 }
 
-// ─── URL, Domain & Politeness Validation ──────────────────────────────────────
+// ─── SSRF IP & URL Hardening ──────────────────────────────────────────────────
 
 const FORBIDDEN_CRAWL_PATH_PREFIXES = [
   "/admin",
@@ -65,19 +72,163 @@ const FORBIDDEN_CRAWL_PATH_PREFIXES = [
   "/api/",
 ];
 
-const PRIVATE_HOST_PATTERNS = [
-  /^localhost$/i,
-  /^127\./,
-  /^10\./,
-  /^192\.168\./,
-  /^172\.(1[6-9]|2\d|3[0-1])\./,
-  /^169\.254\./,
-  /^0\.0\.0\.0$/,
-  /^::1$/,
-  /^\[::1\]$/,
-  /\.local$/i,
-  /\.internal$/i,
-];
+const FORBIDDEN_HOSTNAMES = new Set([
+  "localhost",
+  "localhost.localdomain",
+  "ip6-localhost",
+  "ip6-loopback",
+  "metadata",
+  "metadata.google.internal",
+  "metadata.goog",
+  "instance-data",
+]);
+
+function ipv4ToInt(ip: string): number | null {
+  const parts = ip.split(".");
+  if (parts.length !== 4) return null;
+  let num = 0;
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return null;
+    const oct = parseInt(part, 10);
+    if (oct < 0 || oct > 255) return null;
+    num = (num << 8) | oct;
+  }
+  return num >>> 0;
+}
+
+export function isPublicGlobalIpv4(ip: string): boolean {
+  const num = ipv4ToInt(ip);
+  if (num === null) return false;
+
+  const inRange = (cidrBase: string, prefixLen: number): boolean => {
+    const base = ipv4ToInt(cidrBase)!;
+    const mask = prefixLen === 0 ? 0 : (~0 << (32 - prefixLen)) >>> 0;
+    return (num & mask) === (base & mask);
+  };
+
+  if (inRange("0.0.0.0", 8)) return false;       // Current network
+  if (inRange("10.0.0.0", 8)) return false;      // Private
+  if (inRange("100.64.0.0", 10)) return false;   // CGNAT / Shared address space
+  if (inRange("127.0.0.0", 8)) return false;     // Loopback
+  if (inRange("169.254.0.0", 16)) return false;  // Link-local & Cloud Metadata (169.254.169.254)
+  if (inRange("172.16.0.0", 12)) return false;   // Private
+  if (inRange("192.0.0.0", 24)) return false;    // IETF Protocol Assignments
+  if (inRange("192.0.2.0", 24)) return false;    // TEST-NET-1
+  if (inRange("192.88.99.0", 24)) return false;  // 6to4 Relay Anycast
+  if (inRange("192.168.0.0", 16)) return false;  // Private
+  if (inRange("198.18.0.0", 15)) return false;   // Benchmarking
+  if (inRange("198.51.100.0", 24)) return false; // TEST-NET-2
+  if (inRange("203.0.113.0", 24)) return false;  // TEST-NET-3
+  if (inRange("224.0.0.0", 4)) return false;     // Multicast
+  if (inRange("240.0.0.0", 4)) return false;     // Reserved / Broadcast
+
+  return true;
+}
+
+function expandIpv6(ip: string): number[] | null {
+  const clean = ip.toLowerCase().split("%")[0]; // Strip zone index if any
+  const halves = clean.split("::");
+  if (halves.length > 2) return null;
+
+  const parseSide = (side: string): number[] | null => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const groups: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      if (tok.includes(".")) {
+        // Embedded IPv4 at end (e.g., ::ffff:127.0.0.1)
+        if (i !== tokens.length - 1) return null;
+        const v4 = ipv4ToInt(tok);
+        if (v4 === null) return null;
+        groups.push((v4 >>> 16) & 0xffff, v4 & 0xffff);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/.test(tok)) return null;
+        groups.push(parseInt(tok, 16));
+      }
+    }
+    return groups;
+  };
+
+  const left = parseSide(halves[0]);
+  if (!left) return null;
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : null;
+  }
+
+  const right = parseSide(halves[1]);
+  if (!right) return null;
+
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return null;
+
+  return [...left, ...Array(missing).fill(0), ...right];
+}
+
+export function isPublicGlobalIpv6(ip: string): boolean {
+  const groups = expandIpv6(ip);
+  if (!groups || groups.length !== 8) return false;
+
+  const isAllZero = groups.every((g) => g === 0);
+  if (isAllZero) return false; // :: unspecified
+
+  // ::1 loopback
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) {
+    return false;
+  }
+
+  // ::ffff:0:0/96 (IPv4-mapped IPv6) -> validate mapped IPv4
+  if (
+    groups.slice(0, 5).every((g) => g === 0) &&
+    groups[5] === 0xffff
+  ) {
+    const v4 = `${(groups[6] >> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >> 8) & 0xff}.${groups[7] & 0xff}`;
+    return isPublicGlobalIpv4(v4);
+  }
+
+  // ::/96 IPv4-compatible IPv6
+  if (groups.slice(0, 6).every((g) => g === 0)) {
+    const v4 = `${(groups[6] >> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >> 8) & 0xff}.${groups[7] & 0xff}`;
+    return isPublicGlobalIpv4(v4);
+  }
+
+  // 64:ff9b::/96 NAT64
+  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
+    return false;
+  }
+
+  // fc00::/7 Unique Local Address (ULA)
+  if ((groups[0] & 0xfe00) === 0xfc00) return false;
+
+  // fe80::/10 Link-Local
+  if ((groups[0] & 0xffc0) === 0xfe80) return false;
+
+  // fec0::/10 Deprecated Site-Local
+  if ((groups[0] & 0xffc0) === 0xfec0) return false;
+
+  // ff00::/8 Multicast
+  if ((groups[0] & 0xff00) === 0xff00) return false;
+
+  // 2001:db8::/32 Documentation
+  if (groups[0] === 0x2001 && groups[1] === 0x0db8) return false;
+
+  // 2001::/32 Teredo
+  if (groups[0] === 0x2001 && groups[1] === 0x0000) return false;
+
+  // 100::/64 Discard-Only
+  if (groups[0] === 0x0100 && groups.slice(1, 4).every((g) => g === 0)) return false;
+
+  return true;
+}
+
+export function isPublicGlobalIp(ip: string): boolean {
+  const clean = ip.trim().replace(/^\[|\]$/g, "");
+  const version = isIP(clean);
+  if (version === 4) return isPublicGlobalIpv4(clean);
+  if (version === 6) return isPublicGlobalIpv6(clean);
+  return false;
+}
 
 export function extractNormalizedDomain(input: string): string {
   const trimmed = input.trim();
@@ -85,36 +236,82 @@ export function extractNormalizedDomain(input: string): string {
   try {
     const withProtocol = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
     const parsed = new URL(withProtocol);
-    return parsed.hostname.toLowerCase().replace(/^www\./, "");
+    return parsed.hostname.toLowerCase().replace(/\.$/, "").replace(/^www\./, "");
   } catch {
     return trimmed
       .toLowerCase()
       .replace(/^https?:\/\//, "")
       .replace(/^www\./, "")
       .split("/")[0]
-      .split(":")[0];
+      .split(":")[0]
+      .replace(/\.$/, "");
   }
 }
 
-export function validateOfficialUrl(rawUrl: string): { valid: boolean; url?: URL; reason?: string } {
+export interface UrlValidationOptions {
+  allowPrivatePaths?: boolean;
+}
+
+export function validateOfficialUrl(
+  rawUrl: string,
+  options: UrlValidationOptions = {}
+): { valid: boolean; url?: URL; reason?: string } {
   try {
     const parsed = new URL(rawUrl.trim());
+
     if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
       return { valid: false, reason: `Esquema no permitido: ${parsed.protocol}` };
     }
-    const hostname = parsed.hostname.toLowerCase();
-    if (!hostname || !hostname.includes(".")) {
-      return { valid: false, reason: `Dominio inválido: ${hostname}` };
+
+    if (parsed.username !== "" || parsed.password !== "") {
+      return { valid: false, reason: "URL con credenciales embebidas prohibida" };
     }
-    if (PRIVATE_HOST_PATTERNS.some((rx) => rx.test(hostname))) {
-      return { valid: false, reason: `Host privado o local prohibido: ${hostname}` };
-    }
-    const lowerPath = parsed.pathname.toLowerCase();
-    for (const forbidden of FORBIDDEN_CRAWL_PATH_PREFIXES) {
-      if (lowerPath === forbidden || lowerPath.startsWith(forbidden.endsWith("/") ? forbidden : `${forbidden}/`)) {
-        return { valid: false, reason: `Ruta privada/administrativa/checkout excluida: ${parsed.pathname}` };
+
+    if (parsed.port !== "") {
+      const portNum = parseInt(parsed.port, 10);
+      const allowedPort = parsed.protocol === "https:" ? 443 : 80;
+      if (isNaN(portNum) || portNum !== allowedPort) {
+        return { valid: false, reason: `Puerto no autorizado: ${parsed.port}` };
       }
     }
+
+    const hostname = parsed.hostname.toLowerCase().replace(/\.$/, "");
+    const bareHost = hostname.replace(/^\[|\]$/g, "");
+
+    if (!bareHost) {
+      return { valid: false, reason: "Hostname vacío" };
+    }
+
+    if (
+      FORBIDDEN_HOSTNAMES.has(bareHost) ||
+      bareHost.endsWith(".localhost") ||
+      bareHost.endsWith(".local") ||
+      bareHost.endsWith(".internal")
+    ) {
+      return { valid: false, reason: `Host privado o reservado prohibido: ${bareHost}` };
+    }
+
+    // Check if hostname is an IP literal (IPv4, IPv6, or WHATWG-normalized integer/octal/hex IP)
+    if (isIP(bareHost) !== 0) {
+      if (!isPublicGlobalIp(bareHost)) {
+        return { valid: false, reason: `Dirección IP no pública prohibida: ${bareHost}` };
+      }
+    } else if (!bareHost.includes(".")) {
+      // Single-label hostnames (e.g. http://redis or http://2130706433)
+      return { valid: false, reason: `Dominio inválido o sin TLD: ${bareHost}` };
+    } else if (/^\d+$/.test(bareHost) || /^0x[0-9a-f]+$/i.test(bareHost)) {
+      return { valid: false, reason: `Representación numérica de IP prohibida: ${bareHost}` };
+    }
+
+    if (!options.allowPrivatePaths) {
+      const lowerPath = parsed.pathname.toLowerCase();
+      for (const forbidden of FORBIDDEN_CRAWL_PATH_PREFIXES) {
+        if (lowerPath === forbidden || lowerPath.startsWith(forbidden.endsWith("/") ? forbidden : `${forbidden}/`)) {
+          return { valid: false, reason: `Ruta privada/administrativa/checkout excluida: ${parsed.pathname}` };
+        }
+      }
+    }
+
     return { valid: true, url: parsed };
   } catch {
     return { valid: false, reason: `URL malformada: ${rawUrl}` };
@@ -210,16 +407,23 @@ export interface RobotsValidationResult {
   crawlDelayMs?: number;
 }
 
-/**
- * Validates whether a target operator URL permits indexing under standard RFC 9309 robots.txt rules.
- * Supports User-agent specificity, Disallow/Allow longest-prefix precedence, and Crawl-delay.
- */
+export const ROBOTS_MAX_BYTES = 500 * 1024; // >= 500 KiB per RFC 9309
+export const PAGE_MAX_BYTES = 2 * 1024 * 1024; // 2 MiB max per page
+export const ROBOTS_CACHE_TTL_MS = 24 * 60 * 60 * 1000; // 24h max ordinary TTL
+export const MAX_REDIRECT_HOPS = 5;
+
 export function validateRobotsRules(
   robotsTxtContent: string,
   targetPath: string,
   userAgent = "AeroValetBot"
 ): RobotsValidationResult {
-  const lines = robotsTxtContent.split(/\r?\n/);
+  // RFC 9309: Limit parsing to at least 500 KiB
+  const boundedText =
+    Buffer.byteLength(robotsTxtContent, "utf8") > ROBOTS_MAX_BYTES
+      ? Buffer.from(robotsTxtContent, "utf8").subarray(0, ROBOTS_MAX_BYTES).toString("utf8")
+      : robotsTxtContent;
+
+  const lines = boundedText.split(/\r?\n/);
   const normalizedPath = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
 
   let inTargetAgentBlock = false;
@@ -272,8 +476,6 @@ export function validateRobotsRules(
     }
   }
 
-  // Merge wildcard and agent-specific rules, resolving conflicts by longest-prefix specificity
-  // (with agent-specific rules and Allow taking precedence on equal length).
   const activeRules = [
     ...wildcardRules.map((r) => ({ ...r, isAgentSpecific: false })),
     ...agentRules.map((r) => ({ ...r, isAgentSpecific: true })),
@@ -308,22 +510,328 @@ export function validateRobotsRules(
   return { allowed: true, crawlDelayMs };
 }
 
-// ─── Polite HTTP Page Fetcher & Tariff Extractor ──────────────────────────────
+// ─── SSRF-Hardened Pinned-IP HTTP Transport & Safe Downloader ─────────────────
 
-export type FetchLike = (url: string, init?: RequestInit) => Promise<Response>;
+export interface DnsAddressRecord {
+  address: string;
+  family: 4 | 6;
+}
+
+export type DnsLookupImpl = (hostname: string) => Promise<DnsAddressRecord[]>;
+
+export interface SafeHttpResponse {
+  status: number;
+  headers: Record<string, string | undefined>;
+  body: string;
+}
+
+export type PinnedTransportImpl = (params: {
+  url: URL;
+  pinnedIp: string;
+  pinnedFamily: 4 | 6;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  maxBytes: number;
+  allowedContentTypes?: string[];
+  truncateOnMaxBytes?: boolean;
+}) => Promise<SafeHttpResponse>;
 
 export interface CrawlFetchOptions {
-  fetchImpl?: FetchLike;
+  dnsLookupImpl?: DnsLookupImpl;
+  pinnedTransportImpl?: PinnedTransportImpl;
   userAgent?: string;
   defaultDelayMs?: number;
   maxRetries?: number;
+  maxBytes?: number;
+  timeoutMs?: number;
   sleepImpl?: (ms: number) => Promise<void>;
+  robotsCache?: Map<string, RobotsCacheEntry>;
+  nowImpl?: () => number;
 }
 
+export interface RobotsCacheEntry {
+  status: "allow_all" | "disallow_all" | "rules";
+  content?: string;
+  reason?: string;
+  expiresAt: number;
+}
+
+const defaultRobotsCache = new Map<string, RobotsCacheEntry>();
 const domainLastRequestAt = new Map<string, number>();
+
+export function clearRobotsCache(): void {
+  defaultRobotsCache.clear();
+}
 
 async function defaultSleep(ms: number): Promise<void> {
   await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+async function defaultDnsLookupImpl(hostname: string): Promise<DnsAddressRecord[]> {
+  const bare = hostname.replace(/^\[|\]$/g, "");
+  const ipVer = isIP(bare);
+  if (ipVer === 4 || ipVer === 6) {
+    return [{ address: bare, family: ipVer }];
+  }
+  const records = await dnsLookup(bare, { all: true, verbatim: true });
+  return records.map((r) => ({
+    address: r.address,
+    family: r.family === 6 ? 6 : 4,
+  }));
+}
+
+/**
+ * Resolves A/AAAA records and verifies EVERY resolved IP is a public global address.
+ * Fails closed if DNS returns empty or contains ANY private/loopback/link-local/reserved IP.
+ */
+export async function resolveAndValidateDns(
+  hostname: string,
+  dnsFn: DnsLookupImpl = defaultDnsLookupImpl
+): Promise<{ ok: true; pinned: DnsAddressRecord } | { ok: false; reason: string }> {
+  try {
+    const records = await dnsFn(hostname);
+    if (!records || records.length === 0) {
+      return { ok: false, reason: `DNS sin registros A/AAAA para ${hostname}` };
+    }
+    for (const rec of records) {
+      if (!isPublicGlobalIp(rec.address)) {
+        return {
+          ok: false,
+          reason: `Resolución DNS devolvió IP no pública (${rec.address}) para ${hostname}`,
+        };
+      }
+    }
+    return { ok: true, pinned: records[0] };
+  } catch (err) {
+    return {
+      ok: false,
+      reason: `Error de resolución DNS para ${hostname}: ${err instanceof Error ? err.message : "desconocido"}`,
+    };
+  }
+}
+
+function isContentTypeAllowed(contentTypeHeader: string | undefined, allowedList: string[]): boolean {
+  if (!contentTypeHeader) return false;
+  const mime = contentTypeHeader.split(";")[0].trim().toLowerCase();
+  return allowedList.includes(mime);
+}
+
+/**
+ * Executes a single HTTP/HTTPS request pinned directly to `pinnedIp` via custom `lookup`,
+ * preserving Host header and TLS SNI (`servername`) to prevent DNS rebinding.
+ * Never follows redirects automatically. Reads response in bounded chunks.
+ */
+async function defaultPinnedTransport(params: {
+  url: URL;
+  pinnedIp: string;
+  pinnedFamily: 4 | 6;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  maxBytes: number;
+  allowedContentTypes?: string[];
+  truncateOnMaxBytes?: boolean;
+}): Promise<SafeHttpResponse> {
+  return await new Promise((resolve, reject) => {
+    const isHttps = params.url.protocol === "https:";
+    const mod = isHttps ? https : http;
+    const port = params.url.port ? parseInt(params.url.port, 10) : isHttps ? 443 : 80;
+    const hostname = params.url.hostname.replace(/^\[|\]$/g, "");
+
+    let settled = false;
+    let req: http.ClientRequest | null = null;
+    let resRef: http.IncomingMessage | null = null;
+
+    const cleanup = () => {
+      clearTimeout(timer);
+      if (resRef && !resRef.destroyed) resRef.destroy();
+      if (req && !req.destroyed) req.destroy();
+    };
+
+    const fail = (err: Error) => {
+      if (settled) return;
+      settled = true;
+      cleanup();
+      reject(err);
+    };
+
+    const timer = setTimeout(() => {
+      fail(new Error(`Timeout de conexión/lectura (${params.timeoutMs}ms)`));
+    }, params.timeoutMs);
+
+    const reqOptions: https.RequestOptions = {
+      protocol: params.url.protocol,
+      hostname,
+      port,
+      path: `${params.url.pathname}${params.url.search}`,
+      method: "GET",
+      headers: {
+        ...params.headers,
+        Host: params.url.host,
+      },
+      // Pin socket to already-validated IP so Node never re-resolves DNS
+      lookup: ((_h: string, _o: unknown, cb: (err: NodeJS.ErrnoException | null, address: string, family: number) => void) => {
+        cb(null, params.pinnedIp, params.pinnedFamily);
+      }) as unknown as http.RequestOptions["lookup"],
+      ...(isHttps ? { servername: hostname } : {}),
+    };
+
+    req = mod.request(reqOptions, (res) => {
+      resRef = res;
+      const status = res.statusCode ?? 0;
+      const normalizedHeaders: Record<string, string | undefined> = {};
+      for (const [k, v] of Object.entries(res.headers)) {
+        normalizedHeaders[k.toLowerCase()] = Array.isArray(v) ? v[0] : v;
+      }
+
+      // If redirect, return immediately without reading body
+      if (status >= 300 && status < 400) {
+        settled = true;
+        cleanup();
+        resolve({ status, headers: normalizedHeaders, body: "" });
+        return;
+      }
+
+      // Validate Content-Type on 2xx responses if configured
+      if (status >= 200 && status < 300 && params.allowedContentTypes) {
+        if (!isContentTypeAllowed(normalizedHeaders["content-type"], params.allowedContentTypes)) {
+          fail(new Error(`Content-Type no permitido: ${normalizedHeaders["content-type"] ?? "ausente"}`));
+          return;
+        }
+      }
+
+      // Reject early if Content-Length exceeds maxBytes (when not truncating)
+      const contentLen = normalizedHeaders["content-length"]
+        ? parseInt(normalizedHeaders["content-length"], 10)
+        : NaN;
+      if (!params.truncateOnMaxBytes && !isNaN(contentLen) && contentLen > params.maxBytes) {
+        fail(new Error(`Respuesta excede límite de tamaño (${contentLen} > ${params.maxBytes} bytes)`));
+        return;
+      }
+
+      const chunks: Buffer[] = [];
+      let totalBytes = 0;
+
+      res.on("data", (chunk: Buffer) => {
+        if (settled) return;
+        const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+        if (totalBytes + buf.length > params.maxBytes) {
+          if (params.truncateOnMaxBytes) {
+            const remaining = params.maxBytes - totalBytes;
+            if (remaining > 0) chunks.push(buf.subarray(0, remaining));
+            settled = true;
+            const body = Buffer.concat(chunks).toString("utf8");
+            cleanup();
+            resolve({ status, headers: normalizedHeaders, body });
+            return;
+          }
+          fail(new Error(`Cuerpo de respuesta excede el límite de ${params.maxBytes} bytes`));
+          return;
+        }
+        totalBytes += buf.length;
+        chunks.push(buf);
+      });
+
+      res.on("end", () => {
+        if (settled) return;
+        settled = true;
+        const body = Buffer.concat(chunks).toString("utf8");
+        cleanup();
+        resolve({ status, headers: normalizedHeaders, body });
+      });
+
+      res.on("error", (err) => fail(err));
+    });
+
+    req.on("error", (err) => fail(err));
+    req.end();
+  });
+}
+
+/**
+ * Performs an SSRF-safe HTTP GET with manual redirect following (max 5 hops),
+ * DNS/IP validation on every hop, and no HTTPS->HTTP downgrade.
+ */
+async function safeHttpGetWithRedirects(
+  initialUrl: URL,
+  options: {
+    dnsLookupImpl: DnsLookupImpl;
+    pinnedTransportImpl: PinnedTransportImpl;
+    headers: Record<string, string>;
+    timeoutMs: number;
+    maxBytes: number;
+    allowedContentTypes?: string[];
+    truncateOnMaxBytes?: boolean;
+    allowPrivatePaths?: boolean;
+  }
+): Promise<{ ok: true; response: SafeHttpResponse; finalUrl: URL } | { ok: false; reason: string }> {
+  let currentUrl = initialUrl;
+  const visited = new Set<string>([currentUrl.toString()]);
+
+  for (let hop = 0; hop <= MAX_REDIRECT_HOPS; hop++) {
+    const dnsCheck = await resolveAndValidateDns(currentUrl.hostname, options.dnsLookupImpl);
+    if (!dnsCheck.ok) {
+      return { ok: false, reason: dnsCheck.reason };
+    }
+
+    let response: SafeHttpResponse;
+    try {
+      response = await options.pinnedTransportImpl({
+        url: currentUrl,
+        pinnedIp: dnsCheck.pinned.address,
+        pinnedFamily: dnsCheck.pinned.family,
+        headers: options.headers,
+        timeoutMs: options.timeoutMs,
+        maxBytes: options.maxBytes,
+        allowedContentTypes: options.allowedContentTypes,
+        truncateOnMaxBytes: options.truncateOnMaxBytes,
+      });
+    } catch (err) {
+      return {
+        ok: false,
+        reason: err instanceof Error ? err.message : "Error de transporte HTTP",
+      };
+    }
+
+    if (response.status >= 300 && response.status < 400) {
+      if (hop === MAX_REDIRECT_HOPS) {
+        return { ok: false, reason: `Máximo de redirecciones (${MAX_REDIRECT_HOPS}) excedido` };
+      }
+      const location = response.headers["location"];
+      if (!location) {
+        return { ok: false, reason: `Redirección HTTP ${response.status} sin cabecera Location` };
+      }
+
+      let nextUrlRaw: string;
+      try {
+        nextUrlRaw = new URL(location, currentUrl).toString();
+      } catch {
+        return { ok: false, reason: `Location de redirección malformada: ${location}` };
+      }
+
+      const nextValidation = validateOfficialUrl(nextUrlRaw, {
+        allowPrivatePaths: options.allowPrivatePaths,
+      });
+      if (!nextValidation.valid || !nextValidation.url) {
+        return { ok: false, reason: `Redirección bloqueada: ${nextValidation.reason}` };
+      }
+
+      if (currentUrl.protocol === "https:" && nextValidation.url.protocol === "http:") {
+        return { ok: false, reason: "Downgrade de protocolo HTTPS a HTTP prohibido en redirección" };
+      }
+
+      const normalizedNext = nextValidation.url.toString();
+      if (visited.has(normalizedNext)) {
+        return { ok: false, reason: `Bucle de redirecciones detectado hacia ${normalizedNext}` };
+      }
+      visited.add(normalizedNext);
+      currentUrl = nextValidation.url;
+      continue;
+    }
+
+    return { ok: true, response, finalUrl: currentUrl };
+  }
+
+  return { ok: false, reason: "Máximo de redirecciones excedido" };
 }
 
 export interface PageFetchResult {
@@ -334,9 +842,12 @@ export interface PageFetchResult {
   reason?: string;
 }
 
+const ALLOWED_PAGE_MIME_TYPES = ["text/html", "application/xhtml+xml", "text/plain"];
+const ALLOWED_ROBOTS_MIME_TYPES = ["text/plain", "text/html"];
+
 /**
- * Checks robots.txt on the target origin, enforces Crawl-delay and backoff,
- * and downloads the operator's real page content.
+ * Evaluates robots.txt on the target origin (RFC 9309 + SSRF protection + 24h cache),
+ * enforces Crawl-delay & backoff, and downloads the operator's real page content safely.
  */
 export async function fetchOperatorPageWithCompliance(
   targetUrl: string,
@@ -348,96 +859,159 @@ export async function fetchOperatorPageWithCompliance(
   }
 
   const parsedUrl = urlCheck.url;
-  const fetchFn = options.fetchImpl ?? fetch;
+  const dnsFn = options.dnsLookupImpl ?? defaultDnsLookupImpl;
+  const transportFn = options.pinnedTransportImpl ?? defaultPinnedTransport;
   const userAgent = options.userAgent ?? "AeroValetBot";
   const sleepFn = options.sleepImpl ?? defaultSleep;
   const maxRetries = options.maxRetries ?? 2;
+  const maxBytes = options.maxBytes ?? PAGE_MAX_BYTES;
+  const timeoutMs = options.timeoutMs ?? 10000;
+  const cache = options.robotsCache ?? defaultRobotsCache;
+  const nowFn = options.nowImpl ?? Date.now;
 
-  // 1. Fetch and evaluate robots.txt
-  const robotsUrl = `${parsedUrl.origin}/robots.txt`;
-  let crawlDelayMs = options.defaultDelayMs ?? 1000;
+  // 1. Evaluate robots.txt (cache + RFC 9309 + SSRF protection)
+  const originKey = parsedUrl.origin.toLowerCase();
+  const now = nowFn();
+  let cacheEntry = cache.get(originKey);
 
-  try {
-    const robotsRes = await fetchFn(robotsUrl, {
-      headers: { "User-Agent": userAgent },
-      signal: AbortSignal.timeout(5000),
+  if (!cacheEntry || cacheEntry.expiresAt <= now) {
+    const robotsUrl = new URL(`${parsedUrl.origin}/robots.txt`);
+    const robotsRes = await safeHttpGetWithRedirects(robotsUrl, {
+      dnsLookupImpl: dnsFn,
+      pinnedTransportImpl: transportFn,
+      headers: { "User-Agent": userAgent, Accept: "text/plain" },
+      timeoutMs: Math.min(timeoutMs, 5000),
+      maxBytes: ROBOTS_MAX_BYTES,
+      allowedContentTypes: ALLOWED_ROBOTS_MIME_TYPES,
+      truncateOnMaxBytes: true,
+      allowPrivatePaths: true,
     });
-    if (robotsRes.ok) {
-      const robotsTxt = await robotsRes.text();
-      const robotsCheck = validateRobotsRules(
-        robotsTxt,
-        `${parsedUrl.pathname}${parsedUrl.search}`,
-        userAgent
-      );
-      if (robotsCheck.crawlDelayMs && robotsCheck.crawlDelayMs > crawlDelayMs) {
-        crawlDelayMs = robotsCheck.crawlDelayMs;
-      }
-      if (!robotsCheck.allowed) {
-        return {
-          fetched: false,
-          blockedByRobots: true,
-          reason: robotsCheck.reason,
-        };
-      }
+
+    if (!robotsRes.ok) {
+      // Network error / timeout / SSRF block on robots.txt -> FAIL CLOSED
+      return {
+        fetched: false,
+        blockedByRobots: true,
+        reason: `Error descargando robots.txt (política fail-closed): ${robotsRes.reason}`,
+      };
     }
-  } catch {
-    // If robots.txt cannot be reached, proceed politely with default crawlDelayMs
+
+    const rStatus = robotsRes.response.status;
+    if (rStatus >= 200 && rStatus < 300) {
+      cacheEntry = {
+        status: "rules",
+        content: robotsRes.response.body,
+        expiresAt: now + ROBOTS_CACHE_TTL_MS,
+      };
+      cache.set(originKey, cacheEntry);
+    } else if (rStatus === 401 || rStatus === 403 || rStatus === 429) {
+      // Conservative policy for 401/403/429 -> Disallow
+      cacheEntry = {
+        status: "disallow_all",
+        reason: `robots.txt devolvió HTTP ${rStatus} (política conservadora: desautorizado)`,
+        expiresAt: now + ROBOTS_CACHE_TTL_MS,
+      };
+      cache.set(originKey, cacheEntry);
+    } else if (rStatus >= 400 && rStatus < 500) {
+      // 404/410/other 4xx per RFC 9309 -> treat as unavailable (allow)
+      cacheEntry = {
+        status: "allow_all",
+        expiresAt: now + ROBOTS_CACHE_TTL_MS,
+      };
+      cache.set(originKey, cacheEntry);
+    } else {
+      // 5xx or unexpected status -> FAIL CLOSED (disallow all, do not cache long)
+      return {
+        fetched: false,
+        blockedByRobots: true,
+        reason: `robots.txt devolvió HTTP ${rStatus} (error de servidor: desautorizado)`,
+      };
+    }
   }
 
-  // 2. Enforce domain rate limiting
+  let crawlDelayMs = options.defaultDelayMs ?? 1000;
+  if (cacheEntry.status === "disallow_all") {
+    return {
+      fetched: false,
+      blockedByRobots: true,
+      reason: cacheEntry.reason ?? "Desautorizado por política de robots.txt",
+    };
+  }
+  if (cacheEntry.status === "rules" && cacheEntry.content !== undefined) {
+    // Apply rules against ORIGINAL host path even if robots.txt redirected
+    const robotsCheck = validateRobotsRules(
+      cacheEntry.content,
+      `${parsedUrl.pathname}${parsedUrl.search}`,
+      userAgent
+    );
+    if (robotsCheck.crawlDelayMs && robotsCheck.crawlDelayMs > crawlDelayMs) {
+      crawlDelayMs = robotsCheck.crawlDelayMs;
+    }
+    if (!robotsCheck.allowed) {
+      return {
+        fetched: false,
+        blockedByRobots: true,
+        reason: robotsCheck.reason,
+      };
+    }
+  }
+
+  // 2. Enforce per-domain rate limiting
   const domain = parsedUrl.hostname.toLowerCase();
   const lastAt = domainLastRequestAt.get(domain);
   if (lastAt !== undefined) {
-    const elapsed = Date.now() - lastAt;
+    const elapsed = nowFn() - lastAt;
     if (elapsed < crawlDelayMs) {
       await sleepFn(crawlDelayMs - elapsed);
     }
   }
 
-  // 3. Download page with exponential backoff on 429/5xx
+  // 3. Download page with SSRF-protected redirects, bounded body, and exponential backoff
   for (let attempt = 0; attempt <= maxRetries; attempt++) {
-    domainLastRequestAt.set(domain, Date.now());
-    try {
-      const res = await fetchFn(parsedUrl.toString(), {
-        headers: { "User-Agent": userAgent, Accept: "text/html,application/xhtml+xml,text/plain" },
-        signal: AbortSignal.timeout(10000),
-      });
+    domainLastRequestAt.set(domain, nowFn());
+    const pageRes = await safeHttpGetWithRedirects(parsedUrl, {
+      dnsLookupImpl: dnsFn,
+      pinnedTransportImpl: transportFn,
+      headers: {
+        "User-Agent": userAgent,
+        Accept: "text/html,application/xhtml+xml,text/plain",
+      },
+      timeoutMs,
+      maxBytes,
+      allowedContentTypes: ALLOWED_PAGE_MIME_TYPES,
+      truncateOnMaxBytes: false,
+      allowPrivatePaths: false,
+    });
 
-      if (res.status === 429 || res.status >= 500) {
-        if (attempt < maxRetries) {
-          const backoffMs = crawlDelayMs * Math.pow(2, attempt + 1);
-          await sleepFn(backoffMs);
-          continue;
-        }
-        return { fetched: false, blockedByRobots: false, reason: `HTTP ${res.status}` };
-      }
+    if (!pageRes.ok) {
+      return { fetched: false, blockedByRobots: false, reason: pageRes.reason };
+    }
 
-      if (!res.ok) {
-        return { fetched: false, blockedByRobots: false, reason: `HTTP ${res.status}` };
-      }
-
-      const content = await res.text();
-      if (!content || content.trim().length === 0) {
-        return { fetched: false, blockedByRobots: false, reason: "Contenido vacío" };
-      }
-
-      return {
-        fetched: true,
-        blockedByRobots: false,
-        content,
-        contentHash: computeContentHash(content),
-      };
-    } catch (err) {
+    const status = pageRes.response.status;
+    if (status === 429 || status >= 500) {
       if (attempt < maxRetries) {
-        await sleepFn(crawlDelayMs * Math.pow(2, attempt + 1));
+        const backoffMs = crawlDelayMs * Math.pow(2, attempt + 1);
+        await sleepFn(backoffMs);
         continue;
       }
-      return {
-        fetched: false,
-        blockedByRobots: false,
-        reason: err instanceof Error ? err.message : "Error de red",
-      };
+      return { fetched: false, blockedByRobots: false, reason: `HTTP ${status}` };
     }
+
+    if (status < 200 || status >= 300) {
+      return { fetched: false, blockedByRobots: false, reason: `HTTP ${status}` };
+    }
+
+    const content = pageRes.response.body;
+    if (!content || content.trim().length === 0) {
+      return { fetched: false, blockedByRobots: false, reason: "Contenido vacío" };
+    }
+
+    return {
+      fetched: true,
+      blockedByRobots: false,
+      content,
+      contentHash: computeContentHash(content),
+    };
   }
 
   return { fetched: false, blockedByRobots: false, reason: "Reintentos agotados" };
@@ -460,7 +1034,6 @@ export function extractTariffBandsFromContent(content: string): NormalizedTariff
   const bands: NormalizedTariffBandInput[] = [];
   const seenIntervals = new Set<string>();
 
-  // Pattern: "<days> dia(s) ... <price> € / EUR"
   const dayRegex = /(\d{1,2})\s*(?:d[ií]as?|d)\s*(?::|-|a|por)?\s*(\d{1,4}(?:[.,]\d{1,2})?)\s*(?:€|eur\b)/gi;
   let match: RegExpExecArray | null;
 
@@ -500,10 +1073,6 @@ export interface WebSearchProvider {
   ): Promise<DiscoveredOperatorCandidate[]>;
 }
 
-/**
- * Google Custom Search JSON API Provider.
- * Requires GOOGLE_SEARCH_API_KEY and GOOGLE_SEARCH_CX env vars.
- */
 export class GoogleCustomSearchProvider implements WebSearchProvider {
   name = "GoogleCustomSearchProvider";
   private apiKey?: string;
@@ -538,16 +1107,12 @@ export class GoogleCustomSearchProvider implements WebSearchProvider {
       airportIata: airport.iataCode,
       modality,
       address: "",
-      hasPublishedTariff: false, // Search snippets NEVER verify tariffs
+      hasPublishedTariff: false,
       evidenceSnippet: item.snippet,
     }));
   }
 }
 
-/**
- * Bing Web Search API Provider.
- * Requires BING_SEARCH_API_KEY env var.
- */
 export class BingWebSearchProvider implements WebSearchProvider {
   name = "BingWebSearchProvider";
   private apiKey?: string;
@@ -587,10 +1152,6 @@ export class BingWebSearchProvider implements WebSearchProvider {
   }
 }
 
-/**
- * SerpAPI Provider.
- * Requires SERPAPI_API_KEY env var.
- */
 export class SerpApiSearchProvider implements WebSearchProvider {
   name = "SerpApiSearchProvider";
   private apiKey?: string;
@@ -627,10 +1188,6 @@ export class SerpApiSearchProvider implements WebSearchProvider {
   }
 }
 
-/**
- * Operator Direct Feed Provider.
- * Reads structured partner feeds provided directly by airport parking operators.
- */
 export class OperatorDirectFeedProvider implements WebSearchProvider {
   name = "OperatorDirectFeedProvider";
   constructor(private feedCandidates: DiscoveredOperatorCandidate[] = []) {}
@@ -645,11 +1202,6 @@ export class OperatorDirectFeedProvider implements WebSearchProvider {
   }
 }
 
-/**
- * Test Curated Catalog Provider.
- * EXCLUSIVELY for test fixtures, offline validation, and deterministic suites.
- * NEVER allowed or default in production.
- */
 export class TestCuratedCatalogProvider implements WebSearchProvider {
   name = "TestCuratedCatalogProvider";
   isTestOnly = true;
@@ -668,7 +1220,7 @@ export class TestCuratedCatalogProvider implements WebSearchProvider {
           airportIata: "MAD",
           modality: "valet",
           address: "Terminales T1, T2 y T4 - Vía de Salidas, 28042 Madrid",
-          hasPublishedTariff: false, // Fixture without real downloaded HTML/feed must remain pending_review
+          hasPublishedTariff: false,
           evidenceSnippet: "Fragmento de búsqueda: AparcaMadrid Valet T1-T4",
         },
         {
@@ -781,7 +1333,6 @@ export interface OperatorMatchIdentity {
 }
 
 export function isDuplicateOperator(a: OperatorMatchIdentity, b: OperatorMatchIdentity): boolean {
-  // Airport & modality must match when both are provided so distinct airport branches aren't collapsed
   if (a.airportIata && b.airportIata && a.airportIata !== b.airportIata) {
     return false;
   }
@@ -835,7 +1386,6 @@ export function isAmbiguousOperatorMatch(a: OperatorMatchIdentity, b: OperatorMa
 
   if (!sameAirportAndModality) return false;
 
-  // Same normalized company name but different domain -> ambiguous, needs manual review
   if (a.companyName && b.companyName) {
     const compA = normalizeText(a.companyName);
     const compB = normalizeText(b.companyName);
@@ -922,7 +1472,6 @@ function resolveFeatureWithEvidence(
     return { status: "not_available", evidence: trimmedEvidence };
   }
 
-  // Only allow 'verified' when individual verifiable evidence is provided
   if ((normalized === "verified" || normalized === "true") && trimmedEvidence.length >= 5) {
     return { status: "verified", evidence: trimmedEvidence };
   }
@@ -1002,7 +1551,12 @@ export function importTariffCsv(
     }
 
     const opSlug = rowMap["operator_slug"] || opName.toLowerCase().replace(/[^a-z0-9]/g, "-");
-    const modality = (rowMap["modality"]?.toLowerCase() === "shuttle" ? "shuttle" : "valet") as "valet" | "shuttle";
+    const rawModality = rowMap["modality"]?.trim().toLowerCase();
+    if (rawModality && rawModality !== "valet" && rawModality !== "shuttle") {
+      errors.push({ row: r, error: `modality inválida (recibido: "${rowMap["modality"]}")` });
+      continue;
+    }
+    const modality = (rawModality === "shuttle" ? "shuttle" : "valet") as "valet" | "shuttle";
     const domain = extractNormalizedDomain(sourceUrl);
     const address = rowMap["address"] || "";
     const priceAmountCents = Math.round(priceEuros * 100);
@@ -1066,7 +1620,7 @@ export function importTariffCsv(
           acquisitionMode: "csv",
           contentHash,
           retrievedAt,
-          verificationStatus: "pending_review", // Never auto-verify on import
+          verificationStatus: "pending_review",
           provenanceNotes: `Importación CSV con hash ${contentHash}`,
           rawPayload: { rowCount: rows.length - 1 },
         },
@@ -1203,7 +1757,7 @@ export function importTariffJsonFeed(
       acquisitionMode: "api",
       contentHash,
       retrievedAt,
-      verificationStatus: "pending_review", // Must go through verification workflow before becoming active
+      verificationStatus: "pending_review",
       provenanceNotes: `Feed estructurado validado con hash ${contentHash}`,
       rawPayload: parsed,
     },
@@ -1228,6 +1782,7 @@ export interface IngestionRunResult {
   verifiedFacilitiesCount: number;
   manualConsultationCount: number;
   flaggedAmbiguousCount: number;
+  rejectedUnsafeUrlCount: number;
   records: IngestedFacilityRecord[];
 }
 
@@ -1246,6 +1801,7 @@ export async function runMarketIngestionPipeline(
   let totalCandidates = 0;
   let manualCount = 0;
   let ambiguousCount = 0;
+  let rejectedUnsafeUrlCount = 0;
 
   for (const airport of targetAirports) {
     for (const modality of ["valet", "shuttle"] as const) {
@@ -1253,10 +1809,19 @@ export async function runMarketIngestionPipeline(
       totalCandidates += candidates.length;
 
       for (const cand of candidates) {
-        const normalizedDomain = extractNormalizedDomain(cand.domain || cand.officialUrl);
+        // 0. Mandatory SSRF URL validation even when fetchPages is false
+        const urlCheck = validateOfficialUrl(cand.officialUrl);
+        if (!urlCheck.valid || !urlCheck.url) {
+          rejectedUnsafeUrlCount++;
+          continue;
+        }
+
+        const normalizedDomain = extractNormalizedDomain(urlCheck.url.hostname);
+        const normalizedUrl = urlCheck.url.toString();
+
         const candIdentity: OperatorMatchIdentity = {
           domain: normalizedDomain,
-          sourceUrl: cand.officialUrl,
+          sourceUrl: normalizedUrl,
           legalName: cand.legalName,
           companyName: cand.companyName,
           address: cand.address,
@@ -1300,12 +1865,12 @@ export async function runMarketIngestionPipeline(
 
         const slug = normalizedDomain.replace(/[^a-z0-9]/g, "-") || "unknown-op";
 
-        // 3. Real page fetch with robots.txt compliance (when enabled or rawHtmlContent provided)
+        // 3. Real page fetch with SSRF, DNS pinning & robots.txt compliance
         let downloadedContent = cand.rawHtmlContent ?? "";
         let blockedReason: string | undefined;
 
         if (!downloadedContent && options.fetchPages) {
-          const fetchRes = await fetchOperatorPageWithCompliance(cand.officialUrl, options.crawlOptions);
+          const fetchRes = await fetchOperatorPageWithCompliance(normalizedUrl, options.crawlOptions);
           if (fetchRes.fetched && fetchRes.content) {
             downloadedContent = fetchRes.content;
           } else {
@@ -1313,7 +1878,6 @@ export async function runMarketIngestionPipeline(
           }
         }
 
-        // Compute SHA-256 over real downloaded content (or candidate payload when no page was downloaded)
         const contentToHash =
           downloadedContent.length > 0
             ? downloadedContent
@@ -1326,7 +1890,6 @@ export async function runMarketIngestionPipeline(
               });
         const contentHash = computeContentHash(contentToHash);
 
-        // Extract real tariff bands only from downloaded HTML or explicit direct feed bands
         const extractedBands =
           cand.directTariffBands && cand.directTariffBands.length > 0
             ? cand.directTariffBands
@@ -1379,7 +1942,7 @@ export async function runMarketIngestionPipeline(
             id: `src-${slug}`,
             operatorId: `cand-${slug}`,
             sourceName: `Descubrimiento — ${cand.companyName}`,
-            sourceUrl: cand.officialUrl,
+            sourceUrl: normalizedUrl,
             sourceType: "official_website",
             acquisitionMode: "web_extraction",
             contentHash,
@@ -1410,6 +1973,7 @@ export async function runMarketIngestionPipeline(
     verifiedFacilitiesCount: verifiedCount,
     manualConsultationCount: manualCount,
     flaggedAmbiguousCount: ambiguousCount,
+    rejectedUnsafeUrlCount,
     records: resultRecords,
   };
 }

@@ -62,34 +62,47 @@ export function ParkingDetailModal({
 
   const primaryService = facility?.services[0];
 
-  // Server-authoritative quote state
-  const [quote, setQuote] = useState<PriceSnapshotV3 | null>(facility?.server_quote ?? null);
-  const [isQuoteLoading, setIsQuoteLoading] = useState<boolean>(false);
-  const [quoteError, setQuoteError] = useState<string | null>(null);
+  // Server-authoritative quote state for custom extras
+  const [asyncQuoteState, setAsyncQuoteState] = useState<{
+    key: string;
+    quote: PriceSnapshotV3 | null;
+    error: string | null;
+  } | null>(null);
 
-  // Fetch / recalculate authoritative quote via server action on mount and whenever extras change
+  const usesFastPath = Boolean(
+    facility && primaryService && selectedExtraIds.length === 0 && facility.server_quote
+  );
+  const needsFetch = Boolean(facility && primaryService && !usesFastPath);
+  const requestKey =
+    facility && primaryService
+      ? `${facility.id}:${primaryService.id}:${entryAt}:${exitAt}:${selectedExtraIds.join(",")}`
+      : "";
+
+  const isQuoteLoading = needsFetch && asyncQuoteState?.key !== requestKey;
+  const quote: PriceSnapshotV3 | null =
+    !facility || !primaryService
+      ? null
+      : usesFastPath
+      ? facility.server_quote ?? null
+      : asyncQuoteState?.key === requestKey
+      ? asyncQuoteState.quote
+      : null;
+  const quoteError: string | null =
+    !facility || !primaryService || usesFastPath
+      ? null
+      : asyncQuoteState?.key === requestKey
+      ? asyncQuoteState.error
+      : null;
+
+  // Fetch / recalculate authoritative quote via server action when extras change or fast-path unavailable
   useEffect(() => {
-    if (!facility || !primaryService) {
-      setQuote(null);
-      return;
-    }
-
-    // Fast path: if no extras selected and server_quote already provided on facility, use it
-    if (selectedExtraIds.length === 0 && facility.server_quote) {
-      setQuote(facility.server_quote);
-      setQuoteError(null);
-      setIsQuoteLoading(false);
-      return;
-    }
+    if (!needsFetch || !facility || !primaryService) return;
 
     let isMounted = true;
     const selectedInputs: SelectedExtraInput[] = selectedExtraIds.map((id) => ({
       extra_id: id,
       quantity: 1,
     }));
-
-    setIsQuoteLoading(true);
-    setQuoteError(null);
 
     getServiceQuoteAction({
       facility_id: facility.id,
@@ -100,35 +113,39 @@ export function ParkingDetailModal({
     })
       .then((res) => {
         if (!isMounted) return;
-        setIsQuoteLoading(false);
         if (res.success && res.quote) {
-          setQuote(res.quote);
-          setQuoteError(null);
+          setAsyncQuoteState({ key: requestKey, quote: res.quote, error: null });
         } else {
-          setQuote(null);
-          setQuoteError(res.error || "No se pudo obtener la cotización autorizada.");
+          setAsyncQuoteState({
+            key: requestKey,
+            quote: null,
+            error: res.error || "No se pudo obtener la cotización autorizada.",
+          });
         }
       })
       .catch((err) => {
         if (!isMounted) return;
-        setIsQuoteLoading(false);
-        setQuote(null);
-        setQuoteError(err instanceof Error ? err.message : "Error inesperado al solicitar cotización.");
+        setAsyncQuoteState({
+          key: requestKey,
+          quote: null,
+          error: err instanceof Error ? err.message : "Error inesperado al solicitar cotización.",
+        });
       });
 
     return () => {
       isMounted = false;
     };
-  }, [facility, primaryService, entryAt, exitAt, selectedExtraIds]);
+  }, [needsFetch, requestKey, facility, primaryService, entryAt, exitAt, selectedExtraIds]);
 
   if (!facility) return null;
 
-  const isValet =
-    facility.modality === "valet"
-      ? true
-      : facility.modality === "shuttle"
-      ? false
-      : facility.name.toLowerCase().includes("valet");
+  const isValet = facility.modality === "valet";
+  const isShuttle = facility.modality === "shuttle";
+  const modalityLabel = isValet
+    ? "Valet en Terminal"
+    : isShuttle
+    ? "Lanzadera Shuttle"
+    : "Modalidad pendiente";
   const gallery = [
     isValet
       ? "/images/valet_terminal_dropoff_1792282144660.jpg"
@@ -166,9 +183,9 @@ export function ParkingDetailModal({
         <div className="modal-header">
           <div>
             <div className="modal-badge-row">
-              <span className={`pill-badge ${isValet ? "pill-blue" : "pill-emerald"}`}>
-                {isValet ? <CarFront size={13} /> : <Bus size={13} />}
-                <span>{isValet ? "Valet en Terminal" : "Lanzadera Shuttle"}</span>
+              <span className={`pill-badge ${isValet ? "pill-blue" : isShuttle ? "pill-emerald" : "pill-slate"}`}>
+                {isValet ? <CarFront size={13} /> : isShuttle ? <Bus size={13} /> : <Info size={13} />}
+                <span>{modalityLabel}</span>
               </span>
               <span className="pill-badge pill-slate">
                 Operador autorizado: {facility.operator.name}

@@ -394,7 +394,7 @@ describe("Increment 8 & 8.1: Transactional Integrity, Hardening & Unified Quote"
       expect(res.inquiryId).toMatch(/^demo-inq-[0-9a-f]+/);
     });
 
-    it("produces deterministic idempotent keys for duplicate commercial inquiries", async () => {
+    it("produces deterministic idempotent keys when reusing same idempotency token and distinct IDs across separate tokens", async () => {
       const payload = {
         facility_id: "demo-fac-valet-01",
         service_id: service.id,
@@ -403,12 +403,18 @@ describe("Increment 8 & 8.1: Transactional Integrity, Hardening & Unified Quote"
         exit_at: exitAt2d,
         contact_name: "Duplicate Tester",
         contact_email: "duplicate@aerovalet.demo",
+        idempotency_token: "token_retry_1234567890abcdef",
       };
 
       const res1 = await submitCommercialInquiryAction(payload);
       const res2 = await submitCommercialInquiryAction(payload);
+      const resSeparate = await submitCommercialInquiryAction({
+        ...payload,
+        idempotency_token: "token_new_0987654321fedcba",
+      });
 
       expect(res1.inquiryId).toBe(res2.inquiryId);
+      expect(resSeparate.inquiryId).not.toBe(res1.inquiryId);
     });
   });
 });

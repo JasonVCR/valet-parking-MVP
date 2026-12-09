@@ -1,4 +1,4 @@
-﻿# Real Multi-Session Concurrency Test for AeroValet
+# Real Multi-Session Concurrency Test for AeroValet
 # Validates PostgreSQL row-level locking (SELECT ... FOR UPDATE) and capacity exhaustion
 # across two independent, simultaneous client sessions.
 
@@ -43,8 +43,9 @@ VALUES ('55555555-5555-4555-a555-555555555599', '44444444-4444-4444-a444-4444444
 COMMIT;
 "@
 
+$utf8NoBom = New-Object System.Text.UTF8Encoding $false
 $setupFile = "$env:TEMP\concurrency_setup.sql"
-Set-Content -Path $setupFile -Value $setupSql
+[System.IO.File]::WriteAllText($setupFile, $setupSql, $utf8NoBom)
 & "$pgBin\psql.exe" -p $port -U postgres -d $db -v ON_ERROR_STOP=1 -f $setupFile
 if ($LASTEXITCODE -ne 0) { throw "Failed to set up concurrency test fixtures" }
 
@@ -86,8 +87,8 @@ $betaFile = "$env:TEMP\client_beta.sql"
 $alphaLog = "$env:TEMP\client_alpha.log"
 $betaLog = "$env:TEMP\client_beta.log"
 
-Set-Content -Path $alphaFile -Value $alphaSql
-Set-Content -Path $betaFile -Value $betaSql
+[System.IO.File]::WriteAllText($alphaFile, $alphaSql, $utf8NoBom)
+[System.IO.File]::WriteAllText($betaFile, $betaSql, $utf8NoBom)
 if (Test-Path $alphaLog) { Remove-Item $alphaLog }
 if (Test-Path $betaLog) { Remove-Item $betaLog }
 
@@ -146,8 +147,63 @@ if ($activeHolds -eq "1") {
   throw "CONCURRENCY STATE FAILURE: Expected 1 active hold in database, found $activeHolds"
 }
 
+# 4. Concurrent Commercial Inquiry Idempotency Test across 2 independent sessions
+Write-Host "Launching 2 independent sessions for concurrent submit_commercial_inquiry with same token..."
+$inqTemplate = @'
+\set ON_ERROR_STOP off
+SET ROLE service_role;
+DO $$
+DECLARE
+  v_inq_id uuid;
+BEGIN
+  v_inq_id := public.submit_commercial_inquiry(
+    p_facility_id => '44444444-4444-4444-a444-444444444499',
+    p_entry_at => '2027-07-10T10:00:00Z',
+    p_exit_at => '2027-07-12T10:00:00Z',
+    p_idempotency_key => 'concurrency-inq-token-0001',
+    p_request_hash => repeat('9', 64),
+    p_service_id => '55555555-5555-4555-a555-555555555599',
+    p_contact_name => 'Concurrent Lead',
+    p_contact_email => 'concurrent@aerovalet.test'
+  );
+  RAISE NOTICE '__INQ_TAG___ID:%', v_inq_id;
+EXCEPTION WHEN OTHERS THEN
+  RAISE NOTICE '__INQ_TAG___ERROR:%', SQLERRM;
+END $$;
+'@
+
+$inqAFile = "$env:TEMP\inq_alpha.sql"
+$inqBFile = "$env:TEMP\inq_beta.sql"
+$inqALog = "$env:TEMP\inq_alpha.log"
+$inqBLog = "$env:TEMP\inq_beta.log"
+[System.IO.File]::WriteAllText($inqAFile, ($inqTemplate.Replace("__INQ_TAG__", "INQ_ALPHA")), $utf8NoBom)
+[System.IO.File]::WriteAllText($inqBFile, ($inqTemplate.Replace("__INQ_TAG__", "INQ_BETA")), $utf8NoBom)
+
+$pInqA = Start-Process -FilePath "$pgBin\psql.exe" -ArgumentList "-p $port -U postgres -d $db -f `"$inqAFile`"" -RedirectStandardOutput $inqALog -RedirectStandardError "$env:TEMP\inq_alpha_err.log" -PassThru
+$pInqB = Start-Process -FilePath "$pgBin\psql.exe" -ArgumentList "-p $port -U postgres -d $db -f `"$inqBFile`"" -RedirectStandardOutput $inqBLog -RedirectStandardError "$env:TEMP\inq_beta_err.log" -PassThru
+$pInqA.WaitForExit()
+$pInqB.WaitForExit()
+
+$outInqA = (Get-Content -Path "$env:TEMP\inq_alpha_err.log" -Raw -ErrorAction SilentlyContinue)
+$outInqB = (Get-Content -Path "$env:TEMP\inq_beta_err.log" -Raw -ErrorAction SilentlyContinue)
+Write-Host $outInqA
+Write-Host $outInqB
+
+$mA = [regex]::Match($outInqA, "INQ_ALPHA_ID:([0-9a-f-]+)")
+$mB = [regex]::Match($outInqB, "INQ_BETA_ID:([0-9a-f-]+)")
+if (-not $mA.Success -or -not $mB.Success -or $mA.Groups[1].Value -ne $mB.Groups[1].Value) {
+  throw "INQUIRY CONCURRENCY FAILURE: Expected both sessions to succeed with exact same UUID"
+}
+
+$inqRows = (& "$pgBin\psql.exe" -p $port -U postgres -d $db -t -A -c "SELECT count(*) FROM public.commercial_inquiries WHERE idempotency_key = 'concurrency-inq-token-0001';").Trim()
+if ($inqRows -ne "1") {
+  throw "INQUIRY CONCURRENCY STATE FAILURE: Expected 1 inquiry row, found $inqRows"
+}
+Write-Host ">>> CONCURRENT COMMERCIAL INQUIRY IDEMPOTENCY CONFIRMED: 1 row created, identical UUID ($($mA.Groups[1].Value)) returned to both sessions! <<<" -ForegroundColor Green
+
 # Clean up
 & "$pgBin\psql.exe" -p $port -U postgres -d $db -c @"
+DELETE FROM public.commercial_inquiries WHERE idempotency_key = 'concurrency-inq-token-0001';
 DELETE FROM public.booking_holds WHERE facility_id = '44444444-4444-4444-a444-444444444499';
 DELETE FROM public.services WHERE facility_id = '44444444-4444-4444-a444-444444444499';
 DELETE FROM public.facilities WHERE id = '44444444-4444-4444-a444-444444444499';

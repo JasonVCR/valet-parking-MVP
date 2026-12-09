@@ -69,6 +69,7 @@ function createMockFacility(opts: {
     longitude: -3.56,
     total_capacity: 50,
     operational_buffer: 5,
+    modality: opts.modality,
     feature_ev_charging: opts.evStatus ?? "unknown",
     feature_car_wash: opts.washStatus ?? "unknown",
     feature_covered: "unknown",

@@ -89,12 +89,7 @@ export function ComparisonModal({
                 <tr>
                   <th className="th-label">Aparcamiento</th>
                   {facilities.map((f) => {
-                    const isValet =
-                      f.modality === "valet"
-                        ? true
-                        : f.modality === "shuttle"
-                        ? false
-                        : f.name.toLowerCase().includes("valet");
+                    const isValet = f.modality === "valet";
                     const img = isValet
                       ? "/images/valet_terminal_dropoff_1792282144660.jpg"
                       : "/images/covered_parking_facility_1792282144148.jpg";
@@ -134,17 +129,18 @@ export function ComparisonModal({
                 <tr>
                   <td className="td-label">Modalidad</td>
                   {facilities.map((f) => {
-                    const isValet =
-                      f.modality === "valet"
-                        ? true
-                        : f.modality === "shuttle"
-                        ? false
-                        : f.name.toLowerCase().includes("valet");
+                    const isValet = f.modality === "valet";
+                    const isShuttle = f.modality === "shuttle";
+                    const modalityLabel = isValet
+                      ? "Valet en Terminal"
+                      : isShuttle
+                      ? "Lanzadera Shuttle"
+                      : "Modalidad pendiente";
                     return (
                       <td key={f.id} className="td-val">
-                        <span className={`pill-badge ${isValet ? "pill-blue" : "pill-emerald"}`}>
-                          {isValet ? <CarFront size={13} /> : <Bus size={13} />}
-                          <span>{isValet ? "Valet en Terminal" : "Lanzadera Shuttle"}</span>
+                        <span className={`pill-badge ${isValet ? "pill-blue" : isShuttle ? "pill-emerald" : "pill-slate"}`}>
+                          {isValet ? <CarFront size={13} /> : isShuttle ? <Bus size={13} /> : <ShieldCheck size={13} />}
+                          <span>{modalityLabel}</span>
                         </span>
                       </td>
                     );

@@ -50,7 +50,7 @@ function parseArgs() {
 }
 
 async function persistCandidateTransactionally(
-  supabase: SupabaseClient<any, any, any>,
+  supabase: SupabaseClient,
   rec: IngestedFacilityRecord
 ): Promise<string> {
   const payload = {
@@ -89,7 +89,13 @@ async function persistCandidateTransactionally(
     })),
   };
 
-  const { data, error } = await (supabase as any).rpc("ingest_market_candidate", {
+  const rpcClient = supabase as unknown as {
+    rpc: (
+      fn: string,
+      args: Record<string, unknown>
+    ) => Promise<{ data: unknown; error: { message: string } | null }>;
+  };
+  const { data, error } = await rpcClient.rpc("ingest_market_candidate", {
     p_payload: payload,
   });
 

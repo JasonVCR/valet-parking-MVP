@@ -38,7 +38,7 @@ export function ComparisonBar({
 
           <div className="comparison-chips-list">
             {selectedFacilities.map((f) => {
-              const isValet = f.name.toLowerCase().includes("valet");
+              const isValet = f.modality === "valet";
               const img = isValet
                 ? "/images/valet_terminal_dropoff_1792282144660.jpg"
                 : "/images/covered_parking_facility_1792282144148.jpg";

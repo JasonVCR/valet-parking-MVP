@@ -46,13 +46,14 @@ DECLARE
   v_id2 uuid;
   v_denied boolean := false;
 BEGIN
-  -- Create inquiry via secure server RPC as anon
-  SET LOCAL ROLE anon;
+  -- Create inquiry via service_role RPC and verify idempotency + strict non-PII UUID return
+  SET LOCAL ROLE service_role;
   v_id1 := public.submit_commercial_inquiry(
     p_facility_id => '44444444-4444-4444-a444-444444444444',
     p_entry_at => '2026-12-10T10:00:00Z',
     p_exit_at => '2026-12-12T10:00:00Z',
     p_idempotency_key => '83-test-idempotency-key-0001',
+    p_request_hash => repeat('a', 64),
     p_contact_name => 'Persona Privada',
     p_contact_email => 'privado@aerovalet.test',
     p_contact_phone => '+34600999888',
@@ -65,6 +66,7 @@ BEGIN
     p_entry_at => '2026-12-10T10:00:00Z',
     p_exit_at => '2026-12-12T10:00:00Z',
     p_idempotency_key => '83-test-idempotency-key-0001',
+    p_request_hash => repeat('a', 64),
     p_contact_name => 'Persona Privada',
     p_contact_email => 'privado@aerovalet.test'
   );
@@ -74,6 +76,8 @@ BEGIN
   END IF;
 
   -- Test 1: anon SELECT MUST fail with insufficient_privilege
+  RESET ROLE;
+  SET LOCAL ROLE anon;
   v_denied := false;
   BEGIN
     PERFORM * FROM public.commercial_inquiries;

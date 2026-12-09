@@ -121,6 +121,7 @@ export async function getFacilitiesWithServices(
       )
       .eq("airport_id", airportId)
       .eq("active", true)
+      .in("modality", ["valet", "shuttle"])
       .eq("operators.status", "active")
       .eq("services.active", true)
       .order("name", { ascending: true });
@@ -185,6 +186,7 @@ export async function getFacilitiesWithServices(
       };
 
       if (!services || services.length === 0) continue;
+      if (rest.modality !== "valet" && rest.modality !== "shuttle") continue;
 
       const primaryService = services[0];
       const facilityBands = allBands.filter((b) => b.service_id === primaryService.id);

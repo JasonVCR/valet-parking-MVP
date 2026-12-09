@@ -62,13 +62,13 @@ export function ParkingCard({
       : "Tarifa no reembolsable en caso de cancelación del operador."
     : "Cancelación según condiciones del operador.";
 
-  const isValet =
-    facility.modality === "valet"
-      ? true
-      : facility.modality === "shuttle"
-      ? false
-      : facility.name.toLowerCase().includes("valet") ||
-        primaryService?.name.toLowerCase().includes("valet");
+  const isValet = facility.modality === "valet";
+  const isShuttle = facility.modality === "shuttle";
+  const modalityLabel = isValet
+    ? "Valet en Terminal"
+    : isShuttle
+    ? "Lanzadera Shuttle"
+    : "Modalidad pendiente";
 
   const heroImage = isValet
     ? "/images/valet_terminal_dropoff_1792282144660.jpg"
@@ -117,8 +117,8 @@ export function ParkingCard({
             className="card-img"
           />
           <div className="media-tag-modality">
-            {isValet ? <CarFront size={13} /> : <Bus size={13} />}
-            <span>{isValet ? "Valet en Terminal" : "Lanzadera Shuttle"}</span>
+            {isValet ? <CarFront size={13} /> : isShuttle ? <Bus size={13} /> : <Info size={13} />}
+            <span>{modalityLabel}</span>
           </div>
           <div className="media-tag-security">
             <span>Recinto Vigilado 24h</span>

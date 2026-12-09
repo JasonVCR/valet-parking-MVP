@@ -14,27 +14,16 @@ export interface SearchFilterCriteria {
 }
 
 /**
- * Filter facilities by modality (valet vs shuttle/indicativo).
+ * Filter facilities strictly by structured modality ('valet' | 'shuttle').
+ * Never deduces modality from facility or service names.
+ * Facilities with null/unclassified modality are excluded from modality filters.
  */
 export function filterByModality(
   facilities: FacilityWithServices[],
   modality: ModalityFilter
 ): FacilityWithServices[] {
   if (modality === "all") return facilities;
-  return facilities.filter((f) => {
-    if (f.modality === "valet" || f.modality === "shuttle") {
-      return f.modality === modality;
-    }
-    const isValet =
-      f.name.toLowerCase().includes("valet") ||
-      f.services.some(
-        (s) =>
-          s.name.toLowerCase().includes("valet") ||
-          s.name.toLowerCase().includes("vip") ||
-          s.name.toLowerCase().includes("aparcacoches")
-      );
-    return modality === "valet" ? isValet : !isValet;
-  });
+  return facilities.filter((f) => f.modality === modality);
 }
 
 /**

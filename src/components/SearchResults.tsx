@@ -1,6 +1,6 @@
 "use client";
 
-import React, { useState, useMemo } from "react";
+import React, { useState, useMemo, useRef } from "react";
 import Link from "next/link";
 import type { FacilityWithServices, Airport } from "@/types/domain";
 import { ParkingCard } from "./ParkingCard";
@@ -102,6 +102,8 @@ export function SearchResults({
   };
 
   const [isHolding, setIsHolding] = useState(false);
+  // Preserve idempotency token across retries of the same inquiry, and issue a new token for distinct inquiries
+  const inquiryTokensRef = useRef<Map<string, string>>(new Map());
 
   const handleSelectFacility = async (
     facility: FacilityWithServices,
@@ -113,6 +115,16 @@ export function SearchResults({
 
     if (!authorizedExpectedTotal || authorizedExpectedTotal <= 0) {
       setIsHolding(true);
+      const requestScopeKey = `${facility.id}:${facility.services[0]?.id ?? "none"}:${entryAt}:${exitAt}`;
+      let idempotencyToken = inquiryTokensRef.current.get(requestScopeKey);
+      if (!idempotencyToken) {
+        idempotencyToken =
+          typeof crypto !== "undefined" && typeof crypto.randomUUID === "function"
+            ? crypto.randomUUID()
+            : `inq_${Date.now()}_${Math.random().toString(36).slice(2, 14)}`;
+        inquiryTokensRef.current.set(requestScopeKey, idempotencyToken);
+      }
+
       try {
         const inquiryRes = await submitCommercialInquiryAction({
           facility_id: facility.id,
@@ -122,15 +134,17 @@ export function SearchResults({
           exit_at: exitAt,
           contact_name: "Cliente Solicitante",
           contact_email: "consulta@aerovalet.demo",
+          idempotency_token: idempotencyToken,
         });
 
         if (inquiryRes.success && inquiryRes.inquiryId) {
+          inquiryTokensRef.current.delete(requestScopeKey);
           setBookingNotice(
             `📋 [Tarifa Bajo Consulta] La instalación "${facility.name}" requiere cotización comercial manual. Su solicitud de presupuesto ha sido registrada (Ref: ${inquiryRes.inquiryId.slice(0, 16)}). Puede contactar indicando dicha referencia.`
           );
         } else {
           setBookingNotice(
-            `📋 [Tarifa Bajo Consulta] La instalación "${facility.name}" requiere cotización manual directa con el operador.`
+            `📋 [Tarifa Bajo Consulta] No se pudo registrar la solicitud (${inquiryRes.error || "consulta manual requerida"}).`
           );
         }
       } catch {

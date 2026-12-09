@@ -149,7 +149,7 @@ export function calculateQuote(input: PricingEngineInput): PriceSnapshotV3 {
   const breakdown: PriceLineBreakdown[] = [];
   const appliedRules: PriceRuleAdjustmentSnapshot[] = [];
   let supplierBaseAmount = 0;
-  let matchedTariffSource = tariffSource;
+  const matchedTariffSource = tariffSource;
 
   // 2. Try matching a published fixed Tariff Band
   const activeBands = tariffBands.filter((b) => {
