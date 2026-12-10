@@ -399,5 +399,35 @@ Disallow:
       expect(validateRobotsRules(txt, "/tarifas", "AeroValetBot").allowed).toBe(true);
       expect(validateRobotsRules(txt, "/tarifas", "OtherBot").allowed).toBe(false);
     });
+
+    it("recognizes empty specific group after wildcard Disallow: / and combines multiple matching specific groups", () => {
+      // 1. Empty specific group after User-agent: * / Disallow: / -> allows access & overrides *
+      const emptySpecificAfterWildcard = `
+User-agent: *
+Disallow: /
+
+User-agent: AeroValetBot
+`;
+      expect(validateRobotsRules(emptySpecificAfterWildcard, "/tarifas", "AeroValetBot").allowed).toBe(true);
+      // 2. Absence of specific group falls back to wildcard
+      expect(validateRobotsRules(emptySpecificAfterWildcard, "/tarifas", "UnmatchedBot").allowed).toBe(false);
+
+      // 3. Multiple matching specific groups are combined without merging wildcard rules
+      const multipleSpecificGroups = `
+User-agent: *
+Disallow: /wildcard-blocked/
+
+User-agent: AeroValetBot
+Disallow: /grupo-uno/
+
+User-agent: PartnerBot
+User-agent: AeroValetBot/1.0
+Disallow: /grupo-dos/
+`;
+      expect(validateRobotsRules(multipleSpecificGroups, "/grupo-uno/test", "AeroValetBot").allowed).toBe(false);
+      expect(validateRobotsRules(multipleSpecificGroups, "/grupo-dos/test", "AeroValetBot").allowed).toBe(false);
+      expect(validateRobotsRules(multipleSpecificGroups, "/wildcard-blocked/test", "AeroValetBot").allowed).toBe(true);
+      expect(validateRobotsRules(multipleSpecificGroups, "/wildcard-blocked/test", "GenericCrawler").allowed).toBe(false);
+    });
   });
 });

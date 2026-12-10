@@ -449,6 +449,12 @@ export function validateRobotsRules(
         phase = "header";
         currentAgents = [agent];
       }
+      // Recognize matching specific/wildcard groups even if they contain no directive lines
+      if (matchesSpecificAgent([agent])) {
+        hasSpecificGroup = true;
+      } else if (agent === "*") {
+        hasWildcardGroup = true;
+      }
       continue;
     }
 
