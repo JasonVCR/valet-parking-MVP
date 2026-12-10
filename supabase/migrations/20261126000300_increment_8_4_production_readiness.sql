@@ -496,8 +496,9 @@ CREATE INDEX IF NOT EXISTS facilities_airport_active_modality_idx
   ON public.facilities(airport_id, active, modality)
   WHERE active = true AND modality IS NOT NULL;
 
--- Grant anon read access only to public catalog columns of active operators (never owner_user_id)
-GRANT SELECT (id, name, slug, legal_name, country_code, currency, status, platform_fee_bps)
+-- Grant anon read access only to public catalog columns of active operators (never owner_user_id or platform_fee_bps)
+REVOKE SELECT ON TABLE public.operators FROM anon;
+GRANT SELECT (id, name, slug, legal_name, country_code, currency, status)
   ON TABLE public.operators TO anon;
 
 -- Exclude unclassified facilities (modality IS NULL) from public catalog reads

@@ -50,10 +50,34 @@ Crawl-delay: 1
       expect(res.allowed).toBe(true);
     });
 
-    it("strictly forbids crawling private or disallowed paths", () => {
-      const res = validateRobotsRules(sampleRobotsTxt, "/admin/dashboard");
+    it("strictly forbids crawling private or disallowed paths for matching wildcard crawler", () => {
+      const res = validateRobotsRules(sampleRobotsTxt, "/admin/dashboard", "GenericBot");
       expect(res.allowed).toBe(false);
       expect(res.reason).toContain("Disallow: /admin/");
+    });
+
+    it("selects specific agent group exclusively over wildcard group per RFC 9309", () => {
+      // Because AeroValetBot has a dedicated group in sampleRobotsTxt that does NOT disallow /admin/,
+      // RFC 9309 requires using only the AeroValetBot group rather than merging User-agent: * rules.
+      const res = validateRobotsRules(sampleRobotsTxt, "/admin/dashboard", "AeroValetBot");
+      expect(res.allowed).toBe(true);
+    });
+
+    it("supports consecutive User-agent header lines sharing a rule group per RFC 9309", () => {
+      const groupedRobots = `
+User-agent: AeroValetBot
+User-agent: AnotherBot
+Disallow: /privado/
+Allow: /privado/tarifas
+
+User-agent: *
+User-agent: LegacyBot
+Disallow: /solo-wildcard/
+`;
+      expect(validateRobotsRules(groupedRobots, "/privado/secreto", "AeroValetBot").allowed).toBe(false);
+      expect(validateRobotsRules(groupedRobots, "/privado/tarifas", "AeroValetBot").allowed).toBe(true);
+      expect(validateRobotsRules(groupedRobots, "/solo-wildcard/", "AeroValetBot").allowed).toBe(true);
+      expect(validateRobotsRules(groupedRobots, "/solo-wildcard/", "UnknownBot").allowed).toBe(false);
     });
 
     it("respects specific agent disallow rules", () => {
@@ -166,6 +190,29 @@ Op Good,op-good,MAD,valet,Aeropuerto,https://op.es,1d,0,24,-10.00,flat_stay
       expect(errors[2].error).toContain("min_hours debe ser un entero no negativo");
       expect(errors[3].error).toContain("estrictamente mayor que min_hours");
       expect(errors[4].error).toContain("price_eur debe ser un número positivo");
+    });
+
+    it("rejects CSV missing modality column or rows with empty/invalid modality without inferring valet", () => {
+      const missingColCsv = `
+operator_name,airport_iata,source_url,min_hours,max_hours,price_eur
+Op No Col,MAD,https://opnocol.es/tarifas,0,24,20.00
+`.trim();
+      const missingColRes = importTariffCsv(missingColCsv);
+      expect(missingColRes.validRecords).toHaveLength(0);
+      expect(missingColRes.errors).toHaveLength(1);
+      expect(missingColRes.errors[0].error).toContain("modality");
+
+      const emptyValCsv = `
+operator_name,airport_iata,modality,source_url,min_hours,max_hours,price_eur
+Op Empty,MAD,,https://opempty.es/tarifas,0,24,20.00
+Op Good,MAD,shuttle,https://opgood.es/tarifas,0,24,18.00
+`.trim();
+      const emptyValRes = importTariffCsv(emptyValCsv);
+      expect(emptyValRes.errors).toHaveLength(1);
+      expect(emptyValRes.errors[0].row).toBe(1);
+      expect(emptyValRes.errors[0].error).toContain("modality obligatoria");
+      expect(emptyValRes.validRecords).toHaveLength(1);
+      expect(emptyValRes.validRecords[0].modality).toBe("shuttle");
     });
   });
 

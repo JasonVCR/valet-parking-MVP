@@ -102,8 +102,7 @@ export async function getFacilitiesWithServices(
           id,
           name,
           currency,
-          status,
-          platform_fee_bps
+          status
         ),
         services (
           id,
@@ -170,7 +169,7 @@ export async function getFacilitiesWithServices(
 
     for (const f of facilitiesData) {
       const { operators, services, ...rest } = f as typeof f & {
-        operators: { id: string; name: string; currency: string; status: string; platform_fee_bps?: number | null };
+        operators: { id: string; name: string; currency: string; status: string };
         services: Array<{
           id: string;
           facility_id: string;

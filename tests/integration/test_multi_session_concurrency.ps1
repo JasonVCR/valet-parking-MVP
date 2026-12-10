@@ -8,15 +8,15 @@ $pgBin = "C:\Program Files\PostgreSQL\17\bin"
 $port = "54329"
 $db = "test_aerovalet"
 
-Write-Host "════════════════════════════════════════════════════════════════════════════════"
-Write-Host "AEROVALET — REAL MULTI-SESSION CONCURRENCY TEST"
-Write-Host "════════════════════════════════════════════════════════════════════════════════"
+Write-Host "================================================================================"
+Write-Host "AEROVALET - REAL MULTI-SESSION CONCURRENCY TEST"
+Write-Host "================================================================================"
 
 # 1. Setup Isolated Test Facility with 1 sellable spot (total=1, buffer=0)
 $setupSql = @"
 BEGIN;
 INSERT INTO public.airports (id, iata_code, name, city, country_code, timezone, active)
-VALUES ('11111111-1111-4111-a111-111111111111', 'MAD', 'Adolfo Suárez Madrid-Barajas', 'Madrid', 'ES', 'Europe/Madrid', true)
+VALUES ('11111111-1111-4111-a111-111111111111', 'MAD', 'Adolfo Suarez Madrid-Barajas', 'Madrid', 'ES', 'Europe/Madrid', true)
 ON CONFLICT (id) DO NOTHING;
 
 INSERT INTO auth.users (id, email, role)
@@ -209,6 +209,6 @@ DELETE FROM public.services WHERE facility_id = '44444444-4444-4444-a444-4444444
 DELETE FROM public.facilities WHERE id = '44444444-4444-4444-a444-444444444499';
 "@ | Out-Null
 
-Write-Host "════════════════════════════════════════════════════════════════════════════════"
+Write-Host "================================================================================"
 Write-Host "REAL MULTI-SESSION CONCURRENCY TEST PASSED 100%!"
-Write-Host "════════════════════════════════════════════════════════════════════════════════"
+Write-Host "================================================================================"

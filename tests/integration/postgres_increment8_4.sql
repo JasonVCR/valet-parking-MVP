@@ -395,4 +395,49 @@ BEGIN
   RAISE NOTICE 'TEST 6 PASSED: unclassified facilities hidden from public catalog';
 END $$;
 
+-- ═══════════════════════════════════════════════════════════════════════════════
+-- TEST 7: anon Operator Column Restriction (platform_fee_bps & owner_user_id denied)
+-- ═══════════════════════════════════════════════════════════════════════════════
+DO $$
+DECLARE
+  v_denied boolean;
+  v_op_name text;
+BEGIN
+  SET LOCAL ROLE anon;
+
+  -- Public catalog columns MUST be readable
+  SELECT name INTO v_op_name
+  FROM public.operators
+  WHERE id = '33333333-3333-4333-a333-333333338401';
+
+  IF v_op_name != 'Op 84 SL' THEN
+    RAISE EXCEPTION 'TEST 7a FAILED: expected anon to read public operator name, got %', v_op_name;
+  END IF;
+
+  -- platform_fee_bps MUST be denied to anon
+  v_denied := false;
+  BEGIN
+    PERFORM platform_fee_bps FROM public.operators;
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_denied := true;
+  END;
+  IF NOT v_denied THEN
+    RAISE EXCEPTION 'TEST 7b FAILED: anon was allowed to SELECT platform_fee_bps';
+  END IF;
+
+  -- owner_user_id MUST be denied to anon
+  v_denied := false;
+  BEGIN
+    PERFORM owner_user_id FROM public.operators;
+  EXCEPTION WHEN insufficient_privilege THEN
+    v_denied := true;
+  END;
+  IF NOT v_denied THEN
+    RAISE EXCEPTION 'TEST 7c FAILED: anon was allowed to SELECT owner_user_id';
+  END IF;
+
+  RESET ROLE;
+  RAISE NOTICE 'TEST 7 PASSED: anon strictly denied platform_fee_bps and owner_user_id on operators';
+END $$;
+
 ROLLBACK;

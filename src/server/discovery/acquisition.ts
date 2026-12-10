@@ -170,54 +170,34 @@ export function isPublicGlobalIpv6(ip: string): boolean {
   const groups = expandIpv6(ip);
   if (!groups || groups.length !== 8) return false;
 
-  const isAllZero = groups.every((g) => g === 0);
-  if (isAllZero) return false; // :: unspecified
+  // Explicit defense-in-depth exclusions for unspecified, loopback, mapped/compatible/NAT64, ULA, link-local, multicast
+  if (groups.every((g) => g === 0)) return false; // ::/128
+  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) return false; // ::1/128
+  if (groups.slice(0, 5).every((g) => g === 0) && groups[5] === 0xffff) return false; // ::ffff:0:0/96 IPv4-mapped
+  if (groups.slice(0, 6).every((g) => g === 0)) return false; // ::/96 IPv4-compatible
+  if (groups[0] === 0x0064 && (groups[1] === 0xff9b)) return false; // 64:ff9b::/96 & 64:ff9b:1::/48 NAT64
+  if (groups[0] === 0x0100 && groups.slice(1, 4).every((g) => g === 0)) return false; // 100::/64 Discard-Only
+  if ((groups[0] & 0xfe00) === 0xfc00) return false; // fc00::/7 ULA
+  if ((groups[0] & 0xffc0) === 0xfe80) return false; // fe80::/10 Link-Local
+  if ((groups[0] & 0xffc0) === 0xfec0) return false; // fec0::/10 Site-Local deprecated
+  if ((groups[0] & 0xff00) === 0xff00) return false; // ff00::/8 Multicast
 
-  // ::1 loopback
-  if (groups.slice(0, 7).every((g) => g === 0) && groups[7] === 1) {
+  // Positive allowlist: IANA Global Unicast Address space ONLY (2000::/3 -> 0x2000..0x3fff)
+  // Rejects unassigned/reserved space such as 4000::/3, 6000::/3, 8000::/3, etc.
+  if ((groups[0] & 0xe000) !== 0x2000) {
     return false;
   }
 
-  // ::ffff:0:0/96 (IPv4-mapped IPv6) -> validate mapped IPv4
-  if (
-    groups.slice(0, 5).every((g) => g === 0) &&
-    groups[5] === 0xffff
-  ) {
-    const v4 = `${(groups[6] >> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >> 8) & 0xff}.${groups[7] & 0xff}`;
-    return isPublicGlobalIpv4(v4);
-  }
-
-  // ::/96 IPv4-compatible IPv6
-  if (groups.slice(0, 6).every((g) => g === 0)) {
-    const v4 = `${(groups[6] >> 8) & 0xff}.${groups[6] & 0xff}.${(groups[7] >> 8) & 0xff}.${groups[7] & 0xff}`;
-    return isPublicGlobalIpv4(v4);
-  }
-
-  // 64:ff9b::/96 NAT64
-  if (groups[0] === 0x0064 && groups[1] === 0xff9b && groups.slice(2, 6).every((g) => g === 0)) {
-    return false;
-  }
-
-  // fc00::/7 Unique Local Address (ULA)
-  if ((groups[0] & 0xfe00) === 0xfc00) return false;
-
-  // fe80::/10 Link-Local
-  if ((groups[0] & 0xffc0) === 0xfe80) return false;
-
-  // fec0::/10 Deprecated Site-Local
-  if ((groups[0] & 0xffc0) === 0xfec0) return false;
-
-  // ff00::/8 Multicast
-  if ((groups[0] & 0xff00) === 0xff00) return false;
-
-  // 2001:db8::/32 Documentation
+  // Explicit exclusions for non-global, transition, benchmarking, and documentation ranges inside 2000::/3:
+  // - 2001::/23 (0x2001:0000..0x2001:01ff): IETF Protocol Assignments, Teredo (2001::/32),
+  //   Benchmarking (2001:2::/48), AMT (2001:3::/32), AS112-v6 (2001:4:112::/48), ORCHID/v2 (2001:10::/28, 2001:20::/28)
+  if (groups[0] === 0x2001 && (groups[1] & 0xfe00) === 0x0000) return false;
+  // - 2001:db8::/32 Documentation (RFC 3849)
   if (groups[0] === 0x2001 && groups[1] === 0x0db8) return false;
-
-  // 2001::/32 Teredo
-  if (groups[0] === 0x2001 && groups[1] === 0x0000) return false;
-
-  // 100::/64 Discard-Only
-  if (groups[0] === 0x0100 && groups.slice(1, 4).every((g) => g === 0)) return false;
+  // - 2002::/16 6to4 Transition (RFC 3056 — embeds arbitrary IPv4 addresses)
+  if (groups[0] === 0x2002) return false;
+  // - 3fff::/20 Documentation (RFC 9637)
+  if (groups[0] === 0x3fff && (groups[1] & 0xf000) === 0x0000) return false;
 
   return true;
 }
@@ -425,13 +405,29 @@ export function validateRobotsRules(
 
   const lines = boundedText.split(/\r?\n/);
   const normalizedPath = targetPath.startsWith("/") ? targetPath : `/${targetPath}`;
+  const targetToken = userAgent.split("/")[0].trim().toLowerCase();
 
-  let inTargetAgentBlock = false;
-  let inWildcardBlock = false;
-  const agentRules: Array<{ type: "allow" | "disallow"; path: string }> = [];
+  type GroupPhase = "none" | "header" | "rules";
+  let phase: GroupPhase = "none";
+  let currentAgents: string[] = [];
+
+  let hasSpecificGroup = false;
+  const specificRules: Array<{ type: "allow" | "disallow"; path: string }> = [];
+  let specificCrawlDelay: number | undefined;
+
+  let hasWildcardGroup = false;
   const wildcardRules: Array<{ type: "allow" | "disallow"; path: string }> = [];
-  let agentCrawlDelay: number | undefined;
   let wildcardCrawlDelay: number | undefined;
+
+  const matchesSpecificAgent = (agents: string[]): boolean =>
+    agents.some((agent) => {
+      if (!agent || agent === "*") return false;
+      const agentProduct = agent.split("/")[0].trim();
+      return agentProduct === targetToken;
+    });
+
+  const matchesWildcardAgent = (agents: string[]): boolean =>
+    agents.some((agent) => agent === "*");
 
   for (const rawLine of lines) {
     const commentIdx = rawLine.indexOf("#");
@@ -445,44 +441,56 @@ export function validateRobotsRules(
 
     if (key === "user-agent") {
       const agent = value.toLowerCase();
-      if (agent === userAgent.toLowerCase()) {
-        inTargetAgentBlock = true;
-        inWildcardBlock = false;
-      } else if (agent === "*") {
-        inTargetAgentBlock = false;
-        inWildcardBlock = true;
+      if (phase === "header") {
+        // RFC 9309 Section 2.1: consecutive User-agent lines share the same rule group
+        currentAgents.push(agent);
       } else {
-        inTargetAgentBlock = false;
-        inWildcardBlock = false;
+        // First group or transition after rules of a previous group -> start new group
+        phase = "header";
+        currentAgents = [agent];
       }
-    } else if (inTargetAgentBlock) {
+      continue;
+    }
+
+    if (phase === "none") continue;
+
+    if (key === "disallow" || key === "allow" || key === "crawl-delay") {
+      phase = "rules";
+      const isSpecific = matchesSpecificAgent(currentAgents);
+      const isWildcard = matchesWildcardAgent(currentAgents);
+
+      if (!isSpecific && !isWildcard) continue;
+
+      if (isSpecific) hasSpecificGroup = true;
+      if (isWildcard) hasWildcardGroup = true;
+
       if (key === "disallow" && value.length > 0) {
-        agentRules.push({ type: "disallow", path: value });
+        if (isSpecific) specificRules.push({ type: "disallow", path: value });
+        if (isWildcard) wildcardRules.push({ type: "disallow", path: value });
       } else if (key === "allow" && value.length > 0) {
-        agentRules.push({ type: "allow", path: value });
+        if (isSpecific) specificRules.push({ type: "allow", path: value });
+        if (isWildcard) wildcardRules.push({ type: "allow", path: value });
       } else if (key === "crawl-delay") {
         const sec = parseFloat(value);
-        if (!isNaN(sec) && sec > 0) agentCrawlDelay = Math.round(sec * 1000);
-      }
-    } else if (inWildcardBlock) {
-      if (key === "disallow" && value.length > 0) {
-        wildcardRules.push({ type: "disallow", path: value });
-      } else if (key === "allow" && value.length > 0) {
-        wildcardRules.push({ type: "allow", path: value });
-      } else if (key === "crawl-delay") {
-        const sec = parseFloat(value);
-        if (!isNaN(sec) && sec > 0) wildcardCrawlDelay = Math.round(sec * 1000);
+        if (!isNaN(sec) && sec > 0) {
+          const ms = Math.round(sec * 1000);
+          if (isSpecific) specificCrawlDelay = ms;
+          if (isWildcard) wildcardCrawlDelay = ms;
+        }
       }
     }
   }
 
-  const activeRules = [
-    ...wildcardRules.map((r) => ({ ...r, isAgentSpecific: false })),
-    ...agentRules.map((r) => ({ ...r, isAgentSpecific: true })),
-  ];
-  const crawlDelayMs = agentCrawlDelay ?? wildcardCrawlDelay;
+  // RFC 9309 Section 2.2.1: Select specific matching group(s) exclusively if present;
+  // fall back to '*' wildcard group ONLY when no specific User-agent group matched.
+  const activeRules = hasSpecificGroup
+    ? specificRules
+    : hasWildcardGroup
+    ? wildcardRules
+    : [];
+  const crawlDelayMs = hasSpecificGroup ? specificCrawlDelay : wildcardCrawlDelay;
 
-  let bestMatch: { type: "allow" | "disallow"; path: string; length: number; isAgentSpecific: boolean } | null = null;
+  let bestMatch: { type: "allow" | "disallow"; path: string; length: number } | null = null;
 
   for (const rule of activeRules) {
     const matches = rule.path === "/" || normalizedPath.startsWith(rule.path);
@@ -492,10 +500,9 @@ export function validateRobotsRules(
     if (
       !bestMatch ||
       len > bestMatch.length ||
-      (len === bestMatch.length && rule.isAgentSpecific && !bestMatch.isAgentSpecific) ||
-      (len === bestMatch.length && rule.isAgentSpecific === bestMatch.isAgentSpecific && rule.type === "allow" && bestMatch.type === "disallow")
+      (len === bestMatch.length && rule.type === "allow" && bestMatch.type === "disallow")
     ) {
-      bestMatch = { type: rule.type, path: rule.path, length: len, isAgentSpecific: rule.isAgentSpecific };
+      bestMatch = { type: rule.type, path: rule.path, length: len };
     }
   }
 
@@ -1494,7 +1501,7 @@ export function importTariffCsv(
   }
 
   const header = rows[0].map((c) => c.trim().toLowerCase());
-  const expectedCols = ["operator_name", "airport_iata", "source_url", "min_hours", "max_hours", "price_eur"];
+  const expectedCols = ["operator_name", "airport_iata", "modality", "source_url", "min_hours", "max_hours", "price_eur"];
   for (const col of expectedCols) {
     if (!header.includes(col)) {
       return {
@@ -1551,12 +1558,15 @@ export function importTariffCsv(
     }
 
     const opSlug = rowMap["operator_slug"] || opName.toLowerCase().replace(/[^a-z0-9]/g, "-");
-    const rawModality = rowMap["modality"]?.trim().toLowerCase();
-    if (rawModality && rawModality !== "valet" && rawModality !== "shuttle") {
-      errors.push({ row: r, error: `modality inválida (recibido: "${rowMap["modality"]}")` });
+    const rawModality = (rowMap["modality"] ?? "").trim().toLowerCase();
+    if (rawModality !== "valet" && rawModality !== "shuttle") {
+      errors.push({
+        row: r,
+        error: `modality obligatoria (debe ser 'valet' o 'shuttle'; recibido: "${rowMap["modality"] ?? ""}")`,
+      });
       continue;
     }
-    const modality = (rawModality === "shuttle" ? "shuttle" : "valet") as "valet" | "shuttle";
+    const modality: "valet" | "shuttle" = rawModality;
     const domain = extractNormalizedDomain(sourceUrl);
     const address = rowMap["address"] || "";
     const priceAmountCents = Math.round(priceEuros * 100);

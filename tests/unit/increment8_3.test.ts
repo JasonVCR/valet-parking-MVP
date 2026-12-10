@@ -313,8 +313,8 @@ Crawl-delay: 1
 
   it("CSV import requires individual evidence to mark features as verified", () => {
     const csvWithoutEvidence = `
-operator_name,airport_iata,source_url,min_hours,max_hours,price_eur,ev_charging,covered
-Op Sin Evidencia,MAD,https://opsinevidencia.es/tarifas,0,24,20.00,verified,true
+operator_name,airport_iata,modality,source_url,min_hours,max_hours,price_eur,ev_charging,covered
+Op Sin Evidencia,MAD,valet,https://opsinevidencia.es/tarifas,0,24,20.00,verified,true
 `.trim();
 
     const res = importTariffCsv(csvWithoutEvidence);

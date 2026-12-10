@@ -11,6 +11,7 @@ import {
   isPublicGlobalIpv4,
   isPublicGlobalIpv6,
   validateOfficialUrl,
+  validateRobotsRules,
   resolveAndValidateDns,
   fetchOperatorPageWithCompliance,
   runMarketIngestionPipeline,
@@ -49,21 +50,50 @@ describe("Block A — SSRF Hardening & Crawler Security", () => {
       expect(validateOfficialUrl("http://0x7f.0.0.1/").valid).toBe(false);
     });
 
-    it("rejects IPv6 loopback, link-local, ULA, and IPv4-mapped IPv6 addresses", () => {
+    it("uses positive IPv6 Global Unicast validation and rejects non-global, unassigned, transition & doc ranges", () => {
+      // Valid global unicast IPv6 addresses (2000::/3 outside excluded special ranges)
+      expect(isPublicGlobalIpv6("2606:2800:220:1:248:1893:25c8:1946")).toBe(true);
+      expect(isPublicGlobalIpv6("2001:4860:4860::8888")).toBe(true);
+      expect(isPublicGlobalIpv6("2a00:1450:4003:813::200a")).toBe(true);
+      expect(isPublicGlobalIpv6("2400::1")).toBe(true);
+      expect(isPublicGlobalIpv6("2001:67c:2e8::1")).toBe(true);
+
+      // Loopback, unspecified, link-local, ULA, multicast, NAT64, discard, site-local
+      expect(isPublicGlobalIpv6("::")).toBe(false);
       expect(isPublicGlobalIpv6("::1")).toBe(false);
       expect(isPublicGlobalIpv6("fe80::1")).toBe(false);
+      expect(isPublicGlobalIpv6("fec0::1")).toBe(false);
       expect(isPublicGlobalIpv6("fc00::1")).toBe(false);
       expect(isPublicGlobalIpv6("fd12:3456::1")).toBe(false);
+      expect(isPublicGlobalIpv6("ff02::1")).toBe(false);
+      expect(isPublicGlobalIpv6("64:ff9b::1")).toBe(false);
+      expect(isPublicGlobalIpv6("100::1")).toBe(false);
+
+      // IPv4-mapped / IPv4-compatible
       expect(isPublicGlobalIpv6("::ffff:127.0.0.1")).toBe(false);
       expect(isPublicGlobalIpv6("::ffff:10.0.0.1")).toBe(false);
       expect(isPublicGlobalIpv6("::ffff:169.254.169.254")).toBe(false);
-      expect(isPublicGlobalIpv6("2606:2800:220:1:248:1893:25c8:1946")).toBe(true);
+      expect(isPublicGlobalIpv6("::ffff:93.184.216.34")).toBe(false);
+      expect(isPublicGlobalIp("::ffff:7f00:1")).toBe(false);
+
+      // Outside 2000::/3 global unicast allocation (e.g. 4000::/3, 8000::/3)
+      expect(isPublicGlobalIpv6("4000::1")).toBe(false);
+      expect(isPublicGlobalIpv6("8000::1")).toBe(false);
+      expect(validateOfficialUrl("http://[4000::1]/tarifas").valid).toBe(false);
+
+      // Special-purpose, transition, benchmarking & documentation prefixes inside 2000::/3
+      expect(isPublicGlobalIpv6("2001::1")).toBe(false);       // Teredo 2001::/32
+      expect(isPublicGlobalIpv6("2001:2::1")).toBe(false);     // Benchmarking 2001:2::/48
+      expect(isPublicGlobalIpv6("2001:20::1")).toBe(false);    // ORCHIDv2 2001:20::/28
+      expect(isPublicGlobalIpv6("2001:db8::1")).toBe(false);   // Documentation 2001:db8::/32
+      expect(isPublicGlobalIpv6("2002:7f00:1::1")).toBe(false); // 6to4 transition embedding 127.0.0.1
+      expect(isPublicGlobalIpv6("3fff::1")).toBe(false);       // Documentation RFC 9637 3fff::/20
 
       expect(validateOfficialUrl("http://[::1]/tarifas").valid).toBe(false);
       expect(validateOfficialUrl("http://[fe80::1]/tarifas").valid).toBe(false);
       expect(validateOfficialUrl("http://[::ffff:127.0.0.1]/tarifas").valid).toBe(false);
-      expect(validateOfficialUrl("http://[::ffff:169.254.169.254]/tarifas").valid).toBe(false);
-      expect(isPublicGlobalIp("::ffff:7f00:1")).toBe(false);
+      expect(validateOfficialUrl("http://[2001:db8::1]/tarifas").valid).toBe(false);
+      expect(validateOfficialUrl("http://[2002:7f00:1::1]/tarifas").valid).toBe(false);
     });
 
     it("rejects unauthorized ports and URLs with embedded credentials", () => {
@@ -354,6 +384,20 @@ describe("Block A — SSRF Hardening & Crawler Security", () => {
       expect(res.fetched).toBe(false);
       expect(res.blockedByRobots).toBe(true);
       expect(pageRequested).toBe(false);
+    });
+
+    it("handles RFC 9309 consecutive User-agent lines and empty Disallow in specific group overriding *", () => {
+      const txt = `
+User-agent: *
+Disallow: /
+
+User-agent: AeroValetBot
+User-agent: PartnerBot
+Disallow:
+`;
+      // Specific group with empty Disallow overrides User-agent: * Disallow: /
+      expect(validateRobotsRules(txt, "/tarifas", "AeroValetBot").allowed).toBe(true);
+      expect(validateRobotsRules(txt, "/tarifas", "OtherBot").allowed).toBe(false);
     });
   });
 });
